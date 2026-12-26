@@ -1,17 +1,21 @@
-# YouTube Discovery Engine — этап 4 (Trend Discovery Engine)
+# YouTube Discovery Engine — этапы 1–7 (AI Analyst + локальный Telegram-мониторинг)
 
 Локальное Python-приложение для сбора публичных данных YouTube через YouTube Data API v3,
-накопления истории статистики в SQLite, расчёта динамики роста видео и обнаружения
-формирующихся тематических трендов.
+накопления истории статистики в SQLite, расчёта динамики роста видео, обнаружения
+формирующихся тематических трендов, оценки перспективности входа в контентные
+направления, AI Analyst анализа и непрерывного локального мониторинга с Telegram-алертами.
 
-Текущий этап — Trend Discovery Engine: группировка видео по историческим метаданным,
-анализ публикационной и просмотровой динамики в окнах 24ч/7д/30д, распространение между
-независимыми каналами, отдельный объяснимый Trend Score 0–100 и CLI `trends`.
-Все расчёты воспроизводимы по `as_of`, версии алгоритма, параметрам и исходным ID.
+Текущее состояние: Stage 1–7 реализованы. Схема БД — Alembic `0011` (head). AI Analyst
+работает детерминированно без AI-ключей и может быть дополнительно подключён к
+OpenAI-compatible или локальному провайдеру через явную конфигурацию окружения. AI
+отключён по умолчанию, платные запросы автоматически не выполняются. `python main.py
+monitor` запускает непрерывный локальный мониторинг с Telegram-ботом (`/start`, `/stop`,
+`/status`, `/help`, `/last`, `/stats`); всё хранение и вычисления остаются на компьютере
+пользователя. Web Dashboard и автоматический scheduler не реализованы.
 
-> AI Analyst, Telegram Bot, APScheduler и финальный Opportunity Score не реализованы.
-> `rapid_growth` / `accelerating` / `outlier` и `Trend Score` — разные отдельные
-> сигналы; ни один из них не является Opportunity Score или прогнозом дохода.
+> `rapid_growth` / `accelerating` / `outlier`, `Trend Score`, `Opportunity Score`,
+> `Priority Score` и Telegram-алерты — разные отдельные сигналы; ни один из них не
+> является прогнозом виральности, дохода или вероятностью успеха.
 
 ## Возможности
 
@@ -78,6 +82,166 @@
 - CLI `trends`: список, фильтры status/language/format, сортировка, детали трейда с
   видео, каналами, компонентами, окнами и историей Trend Score. Работает без API-ключа.
 
+### Opportunity Engine (этап 5)
+
+- Отдельная `OpportunityConfig`: все веса, пороги категорий, confidence caps, пороги
+  классификации каналов и масштабы сигналов настраиваются и сохраняются в
+  `opportunity_runs.parameters`.
+- Opportunity Score 0–100: `trend_momentum` (20%), `competition_level` (20%),
+  `newcomer_success` (20%), `entry_accessibility` (15%), `market_stability` (10%),
+  `data_confidence` (15%). Отсутствующие необязательные компоненты исключаются с
+  перенормировкой весов, а не заменяются нулём.
+- Potential Score и Evidence Confidence разделены: Potential — привлекательность по
+  имеющимся сигналам A–E; Evidence Confidence — качество данных 0–100. Низкая
+  достоверность ограничивает итоговый Opportunity Score (caps 70/55) или даёт
+  `opportunity_score = NULL` и категорию `insufficient_data`. Неподтверждённый Potential
+  Score явно помечается `(unconfirmed)` и не выдаётся за рекомендацию.
+- Неполный набор компонентов ограничивает сопоставимость: `component_weight_coverage`
+  (сумма declared weights доступных компонентов) задаёт `coverage_cap = 100*coverage`,
+  а категория `exceptional` требует полного покрытия компонентов.
+- Категории: `exceptional`, `high`, `moderate`, `low`, `insufficient_data` (пороги
+  настраиваются).
+- Competition Analyzer: концентрация просмотров и доли топ-3 считаются по приросту
+  просмотров за один настраиваемый период (`competition_views_window_days=30`) по
+  историческим video snapshots, а не по накопленным lifetime views. Число каналов/видео,
+  доли топ-3 в публикациях, HHI по period views (сырой и нормализованный), медиана
+  просмотров на видео (lifetime — только диагностика), распределение period views по
+  каналам, небольшие каналы, динамика новых участников, исторические channel snapshots
+  (subscribers/total views/growth).
+- Newcomer Analyzer: взаимоисключающие категории `verified_new`, `small_channel`,
+  `recently_observed`, `unknown`; отдельная статистика по каждой категории. Дата
+  создания канала берётся из исторических `channel_metadata_snapshots <= as_of`;
+  отсутствие возможности измерить успех (`NULL`) отделено от измеренного нулевого успеха
+  и не считается негативным сигналом.
+- Entry Accessibility использует только наблюдаемые метаданные (форматы, длительность,
+  частота публикаций, разнообразие форматов, успешные небольшие авторы). Техническая
+  сложность/стоимость производства явно помечается `unknown` и не выводится из названия
+  или тегов.
+- Market Stability оценивает окна 24ч/7д/30д, повторяемость роста, retention 30д,
+  признаки резкого затухания; свежий всплеск без истории ограничивается cap.
+- Data Confidence учитывает наблюдения, полноту истории, свежесть snapshots, число
+  независимых каналов, полноту метаданных, channel snapshots и evaluability, с
+  причинами и caps.
+- Хранение: `opportunity_runs`, `opportunities`, `opportunity_score_history`;
+  идемпотентный `run_key` по `as_of`, параметрам, fingerprint и Trend Run.
+- CLI `opportunities`: список, сортировка, фильтр по категории, limit, `as_of`, детали
+  с компонентами, конкурентным анализом, статистикой новичков, Data Confidence,
+  причинами низкой оценки и историей Opportunity Score. Работает без API-ключа.
+
+### AI Analyst (этап 6)
+
+- **Evidence Builder**: для тренда или возможности собирает `EvidenceBundle` строго по
+  `as_of`: trend/opportunity информацию, video/channel samples, исторические метаданные
+  и статистику, analytics metrics, независимые каналы, source snapshot IDs, freshness,
+  completeness, limitations и детерминированный SHA-256 fingerprint. Текущие метаданные
+  не подставляются вместо отсутствующих исторических; описания видео исключены из MVP;
+  недостаток данных фиксируется явно, NULL не заменяется нулём.
+- **Metadata Intelligence**: детерминированный анализ заголовков (длина, вопросы, числа,
+  эмоциональность, структура, title angles, повторяющиеся токены/фразы), длительности,
+  форматов/Shorts, языка/категорий, cadence, распределения каналов, repeat success и
+  source diversification. Паттерн подтверждается только при `n >= 5`,
+  `supporting_channels >= 2` и ненулевом `pattern_support`; иначе `insufficient_data`.
+  Видео с недостаточной историей/низким `data_confidence` не используются для
+  относительных success-меток.
+- **Confidence System**: раздельно считаются Evidence Confidence (переиспользует Stage 5
+  Opportunity Evidence Confidence или fallback по data confidence/coverage/completeness/
+  freshness), Pattern Support (`prevalence`, `sample_adequacy`, `channel_diversity`,
+  `effect_strength` с перенормировкой доступных весов), Grounding Validity
+  (verified=1.0, unverified=0.50, invalid=0.0; invalid в знаменателе),
+  Hypothesis Confidence (0.40/0.35/0.25 + caps) и Priority Confidence (0.30/0.25/0.25/0.20).
+- **Grounding Engine**: независимо проверяет существование evidence, тип источника,
+  bindings/числа/единицы и семантическую подмену (например, рост просмотров не
+  подтверждает рост аудитории). LLM не может самостоятельно выставить verified,
+  confidence или grounding validity; invalid claims остаются в `claims`, но не попадают
+  в подтверждённые проекции.
+- **Multi-Source Pattern Discovery**: детерминированный Union-Find с фиксированными
+  порогами Jaccard 0.30 / containment 0.60, Unicode NFKC/casefold и CJK bigrams;
+  target=5, formula `clamp((C-1)/(5-1), 0, 1)`, защита от дублирующихся источников.
+- **Trend Explainer**: детерминированное объяснение (что происходит, метрики, повторяющиеся
+  характеристики, независимые каналы, сильнейшие паттерны, возможные объяснения,
+  альтернативные гипотезы, ограничения, что проверить); LLM может добавлять только
+  grounded интерпретацию и гипотезы/рекомендации, не новые факты. Без LLM доступен
+  полноценный детерминированный отчёт.
+- **Concept Generator + OriginalityGuard + Idea Prioritizer**: оригинальные концепции из
+  наблюдаемых паттернов без копирования видео; `production_method` остаётся `unknown`,
+  аудитория — гипотеза, `audience_fit = NULL`, нет прогнозов просмотров/дохода/RPM/
+  стоимости/вероятности успеха. OriginalityGuard (NFKC, casefold, n-граммы, Jaccard/
+  containment, порог, минимальный корпус 5) выдаёт только предупреждение о текстовом
+  сходстве. Priority Score использует pattern_alignment 0.25, pattern_quality 0.20,
+  originality_differentiation 0.20, audience_fit 0.15, evidence_quality 0.10,
+  uncertainty_data_gaps 0.10; при отсутствии обязательного компонента score = NULL,
+  иначе веса доступных компонентов нормализуются, coverage уменьшается. Категории:
+  `test_first >= 75`, `consider >= 50`, `deprioritize < 50`, `insufficient_data`.
+  Stage 5 Opportunity Score передаётся только как `market_context`.
+- **AI Provider Layer**: `DisabledProvider` (по умолчанию, без сети), `FakeProvider`
+  (тесты/офлайн), `OpenAICompatibleProvider` (configurable base_url/model/timeout/retry,
+  SecretStr key, structured JSON validation, sanitized errors), `LocalProvider` (не
+  запускает сервер сам). Секреты не попадают в repr, ошибки, request hashes, cache keys,
+  экспорт и логи.
+- **Budget Guard**: persistent ledger в `ai_llm_calls`, атомарная транзакция SQLite
+  `BEGIN IMMEDIATE`; daily limits 50 запросов / 200000 input / 100000 output; per-run
+  10 / 50000 / 25000; UTC; денежный лимит только при явных ценах и валюте. Резерв до
+  отправки, `expired_consumed` при timeout/network/5xx без автоматического возврата,
+  идемпотентные late/duplicate callbacks, exact overrun, переходы между UTC-днями,
+  ledger сохраняется после удаления run. Поддерживаются `byte_upper_bound` (default) и
+  реальный `provider_tokenizer` без приблизительной подмены.
+- **Persistence, cache, regeneration**: `run_key` не включает `attempt`; семантические
+  параметры, target, as_of, алгоритм и evidence fingerprint входят в ключ. Cache hit не
+  расходует AI-бюджет. Regeneration увеличивает `attempt`, сохраняет старую историю
+  analyses и priority/similarity history концепций. Хранятся provenance, snapshot IDs,
+  версии, провайдер/модель (если использовалась), token usage, budget info, limitations;
+  полные prompts/responses по умолчанию не сохраняются.
+- **CLI**: `ai config`, `ai provider`, `ai trend`, `ai opportunity`, `ai top`,
+  `ai concepts`, `ai regenerate-concepts`, `ai history`, `ai list-concepts`, `ai budget`,
+  `ai usage`, `ai export`, `ai backup`. CLI честно показывает deterministic/hybrid режим,
+  cache reuse, errors fallback, NULL/insufficient_data и не печатает секреты.
+- **Экспорт**: JSON и Markdown с summary, facts, patterns, hypotheses, evidence,
+  confidence, limitations, concepts, priorities, similarity warnings, источниками данных,
+  датой, версией алгоритма, моделью и token usage (если были).
+- **Content Intelligence**: только интерфейс (`discovery/ai/content.py`) для будущих
+  пользовательских/лицензированных материалов; анализ аудио/видео/кадров/сцен и
+  неофициальные транскрипты не реализованы.
+
+### Локальный непрерывный мониторинг + Telegram (этап 7)
+
+- `python main.py monitor` — локальный процесс без VPS/облака: проверяет конфигурацию,
+  Telegram `getMe`, доступность YouTube API (один `videos.list`-запрос с учётом
+  локального quota guard), выводит конфигурацию без токена, запускает long polling и
+  ждёт `/start` (или стартует сразу при `MONITOR_ENABLED_BY_DEFAULT=true` на чистой БД).
+- Цикл: `discover` → `refresh` → `analytics` → `trends` → `opportunities` → Alert
+  Engine → Telegram → ожидание `MONITOR_INTERVAL_MINUTES` (по умолчанию 30 минут).
+  Следующий цикл не запускается, пока предыдущий не завершён; экземпляр защищён
+  межпроцессным lock-файлом.
+- Telegram-команды: `/start`, `/stop`, `/status`, `/help`, `/last`, `/stats`. Бот
+  работает в отдельном long-polling потоке: команды доступны во время цикла, `/stop`
+  останавливает мониторинг, но оставляет бота доступным. Управление разрешено только
+  `TELEGRAM_ALLOWED_CHAT_IDS`; остальные обновления игнорируются. Обработанные
+  `update_id` хранятся в БД и не исполняются повторно после перезапуска.
+- Alert Engine использует **только** готовые строки Stage 3–6: Viral Video Alert
+  требует подтверждённого `rapid_growth`, достаточной `data_confidence` и порога
+  velocity; Emerging Trend Alert — статуса тренда, Trend Score и confidence;
+  Opportunity Alert — категории, Opportunity Score и Evidence Confidence. Пороги,
+  примеры и частота повторных уведомлений настраиваются в `.env`. Популярность сама
+  по себе не является подтверждённой вирусностью; отсутствие данных показывается как
+  «н/д» и не считается негативным сигналом.
+- Защита от дублей: `monitor_alert_state` хранит последний успешно отправленный
+  показатель по каждому `alert_key`, `monitor_alerts` — полную историю доставок
+  (включая pending/ошибки). Повторное уведомление возможно только после cooldown и
+  существенного изменения показателей. Временная ошибка Telegram оставляет доставку
+  pending с exponential backoff; после рестарта старые алерты не отправляются заново.
+- Состояние в БД: `monitor_state`, `monitor_cycles`, `monitor_alerts`,
+  `monitor_alert_state`, `telegram_updates` (миграция `0011`). После аварийного
+  завершения незавершённый цикл помечается `interrupted`, активное состояние и история
+  сохраняются; `/stop` сохраняет остановленное состояние.
+- Квота YouTube: используется существующий `QuotaManager`; local preflight учитывает
+  дневные поисковые и общие вызовы, при исчерпании сбор приостанавливается, а в
+  Telegram один раз за quota-день отправляется предупреждение. Offline-этапы и алерты
+  по уже собранным данным продолжают работать. Один `search.list` расходует поисковый
+  bucket, `videos.list`/`channels.list` — общий.
+- Тесты мониторинга используют только fake/mock Telegram и YouTube API; реальные
+  сообщения и YouTube-квота в тестах не расходуются. Подробная инструкция по созданию
+  бота, Chat ID, настройкам и эксплуатации — в [docs/MONITORING.md](docs/MONITORING.md).
+
 ## Установка (Windows PowerShell)
 
 ```powershell
@@ -91,25 +255,50 @@ notepad .env
 ```
 
 В `.env` вставь ключ в `YOUTUBE_API_KEY`. Для офлайн-команд (`migrate`, `report`,
-`runs`, `queries`, `analytics`, `trends`) ключ не нужен. Runtime-зависимости находятся в
-`requirements.txt` (SQLAlchemy, Alembic, Pydantic Settings, requests, tzdata).
+`runs`, `queries`, `analytics`, `trends`, `opportunities`) ключ не нужен.
+Runtime-зависимости находятся в `requirements.txt` (SQLAlchemy, Alembic, Pydantic
+Settings, requests, tzdata).
 
 ## Быстрый старт
 
 CLI автоматически применяет миграции перед выполнением команды.
 
 ```powershell
-python main.py migrate                  # миграции; текущая ревизия 0006
+python main.py migrate                  # миграции; текущая ревизия 0011
 python main.py queries list             # поисковые профили
 python main.py discover                 # сбор новых видео и каналов
 python main.py refresh                  # известные каналы + видео
 python main.py channels                 # только отслеживаемые каналы
 python main.py analytics                # расчёт и рейтинг аналитики (офлайн)
 python main.py trends                   # обнаружение и просмотр трендов (офлайн)
+python main.py opportunities            # Opportunity Score и разбор (офлайн)
 python main.py report                   # последний запуск + аналитика + предварительные лиды
 python main.py runs --limit 10          # история запусков и расход квоты
 python main.py run                      # discover, refresh, analytics, report (нужен ключ)
+
+# Stage 7: локальный непрерывный мониторинг + Telegram (нужны ключи и токен)
+python main.py monitor                  # long polling; /start запускает циклы, /stop останавливает
+
+# Stage 6 AI Analyst (детерминированный режим работает без AI-ключа)
+python main.py ai config                # проверка конфигурации и лимитов (без секретов)
+python main.py ai provider              # готовность провайдера без сетевого запроса
+python main.py ai trend 1               # анализ конкретного тренда
+python main.py ai opportunity 1         # анализ конкретной возможности
+python main.py ai top --limit 5         # несколько лучших возможностей
+python main.py ai concepts --trend-id 1 # генерация концепций
+python main.py ai regenerate-concepts --trend-id 1
+python main.py ai history               # история анализов
+python main.py ai list-concepts         # сохранённые концепции
+python main.py ai budget                # фактический расход/резервы бюджета
+python main.py ai usage                 # ledger вызовов LLM
+python main.py ai export --analysis-id 1 --format markdown --output reports/analysis_1.md
+python main.py ai backup --kind database --output data/backups/manual.sqlite
 ```
+
+Для команд `ai trend/opportunity/top` можно передавать `--as-of ISO8601`, `--regenerate`,
+`--no-concepts`, `--max-concepts N`. Полная последовательность первого запуска и
+ежедневная эксплуатация описаны в [docs/OPERATIONS.md](docs/OPERATIONS.md), а настройка
+Telegram-бота и мониторинга — в [docs/MONITORING.md](docs/MONITORING.md).
 
 Если PowerShell блокирует активацию: `.\.venv\Scripts\python.exe main.py analytics`.
 
@@ -622,6 +811,352 @@ Trend Score = Σ(component_score_i * weight_used_i), 0 <= Trend Score <= 100
   старые записи не перезаписываются. `trend_score_history` хранит score, статус,
   компоненты, веса, объяснение и ограничения для каждого обнаруженного тренда.
 
+## Opportunity Engine (этап 5)
+
+### CLI
+
+```powershell
+python main.py opportunities
+python main.py opportunities --as-of 2026-01-01T12:00:00Z
+python main.py opportunities --sort score --limit 20
+python main.py opportunities --category high
+python main.py opportunities --sort confidence --limit 10
+python main.py opportunities --opportunity-id 3   # детали без пересчёта
+```
+
+| Параметр | Смысл |
+|---|---|
+| `--as-of ISO8601` | Исторический cutoff для Trend/Analytics/Opportunity расчёта |
+| `--limit N` | Количество opportunities в списке |
+| `--category` | `exceptional`, `high`, `moderate`, `low`, `insufficient_data` |
+| `--sort` | `score`, `potential`, `confidence`, `trend_momentum`, `competition_level`, `newcomer_success`, `entry_accessibility`, `market_stability`, `data_confidence`; NULL всегда в конце |
+| `--opportunity-id ID` | Показать сохранённую возможность: компоненты, веса, конкурентный анализ, статистику новичков, Entry Accessibility, Market Stability, Data Confidence, ограничения и историю Opportunity Score |
+
+Обычный `opportunities` вызывает `TrendEngine.calculate(as_of)` (повторный расчёт с теми
+же данными переиспользует существующий `trend_runs`), затем считает Opportunity Score.
+Повторный вызов с теми же `as_of`, параметрами и неизменными входными данными
+переиспользует `opportunity_runs` по `run_key` без дубликатов. `--opportunity-id` только
+читает БД. API-ключ не требуется.
+
+### OpportunityConfig и компоненты
+
+Веса по умолчанию: `trend_momentum` 0.20, `competition_level` 0.20,
+`newcomer_success` 0.20, `entry_accessibility` 0.15, `market_stability` 0.10,
+`data_confidence` 0.15. Все компоненты нормализованы в 0–100; **больше = выгоднее для
+нового автора**. Для `competition_level` хранимая оценка — это доступность входа
+(`100 - competition_pressure`), сырое давление сохраняется в `raw_metrics`.
+
+A. **Trend Momentum** — взвешенная сумма доступных подсигналов (веса 0.30/0.15/0.15/
+0.15/0.10/0.15, отсутствующие исключаются с перенормировкой):
+
+- `trend_score` — существующий Trend Score как агрегатная база;
+- `publication_change` по primary-окну: `c=0,p=0 → NULL`; `c=0 → 0`;
+  `p=0,c>0 → 100*c/(c+5)`; иначе `50+50*clamp((c-p)/p,-1,1)`;
+- `view_change` по медиане views/day: `prev>0 → 50+50*clamp((cur-prev)/prev,-1,1)`;
+  `prev=0,cur>0 → 100*cur/(cur+100)`; оба 0 → 50; иначе NULL;
+- `velocity` = `100*v/(v+100)`, где `v` — медиана velocity/hour текущего primary-окна;
+- `acceleration` = `50+50*(accelerating-decelerating)/known` по видео текущего окна;
+- `recency` = `recency_score` тренда.
+
+Trend Score используется как одна агрегатная база, а не копируется покомпонентно:
+добавлены изменение темпа публикаций, изменение просмотров, уровень скорости, широта
+ускорения и актуальность, чтобы отличать ускоряющийся тренд от устаревшего всплеска.
+
+B. **Competition Level** — `100 - competition_pressure`, где pressure 0–100:
+`hhi_weight=0.25` (нормализованный HHI по просмотрам), `top3_views=0.20`,
+`top3_publications=0.15`, `publication_volume=0.20` (`min(1, rate/day / 5)`),
+`channel_count=0.10` (`min(1, channels / 20)`), `rate_growth=0.10`
+(`min(1, max(0, publication_rate_change_ratio))`). Недоступные подсигналы (например,
+нет известных просмотров) исключаются с перенормировкой. Большое число каналов имеет
+малый вес: концентрация просмотров и публикаций важнее.
+
+```text
+period_views(video) = latest_views - baseline_views,
+    baseline_views = последний view snapshot с captured_at <= as_of - 30d,
+    latest_views   = последний view snapshot с captured_at <= as_of;
+    если baseline нет, берутся два snapshot внутри окна и delta нормируется
+    на полную длину окна (span >= competition_min_views_span_hours = 1h);
+    иначе period views = NULL (lifetime views не подставляются).
+
+HHI = Σ (channel_period_views_i / total_period_views)^2
+HHI_norm = (HHI - 1/n) / (1 - 1/n), n > 1; для n = 1 → 1
+top3_views_share = Σ(top-3 channel period views) / total_period_views
+top3_publication_share = Σ(top-3 channel publications) / known-channel videos
+```
+
+Неизвестные period views/подписчики не заменяются нулями; HHI и доли считаются только по
+известным положительным period totals. Накопленные lifetime views сохраняются только как
+диагностика (`lifetime_known_views`, `median_lifetime_views_per_video`) и не участвуют в
+концентрации. `CompetitionAnalyzer` также сохраняет число каналов и независимых авторов,
+видео, распределение по каналам, количество небольших каналов, динамику новых участников
+(current/previous окно) и channel snapshots (subscribers, total views,
+subscriber/total_views growth). Отсутствие period-view истории даёт `NULL` для
+view-концентрации и перенормировку весов, а не подмену lifetime views.
+
+C. **Newcomer Success** — использует **только** `verified_new` и `small_channel`;
+`recently_observed` и `unknown` в компонент не входят. Подсигналы: доля каналов с
+Outlier-видео (`target 0.50`, вес 0.30), доля Outlier-видео среди evaluable
+(`target 0.25`, 0.25), доля каналов с повторяющимися Outlier-видео (`>=2`, `target
+0.20`, 0.20), динамика медианы views/day current vs previous primary-окна (0.15),
+присутствие каналов (`min(1, channels/3)`, 0.10). Если eligible-каналов нет или нет ни
+одного evaluable Outlier-показателя, компонент `NULL` (`no_verified_new_or_small_channels`
+/ `newcomer_performance_unavailable`) и веса перенормируются. Наличие канала без результата
+не считается успехом; отсутствие возможности измерить (NULL, недостаточно peer-видео для
+Outlier baseline) отделено от измеренного нулевого успеха (`outlier_rate = 0.0`) и
+попадает в `unavailable_signals`, а не в `negative_signals`.
+
+D. **Entry Accessibility** — только наблюдаемые метаданные: длительность
+(`<=10 мин → 100`, `>=60 мин → 0`, линейно между; вес 0.30), фокус формата
+`100*max(shorts_share, long_share)` среди `short_candidate`/`long_form` (0.20),
+разнообразие форматов — нормированная энтропия по двум форматам (0.10), частота
+публикаций `100*clamp(1 - rate_per_day/5, 0, 1)` (0.15), успешные небольшие/новые авторы
+`100*min(1, successful_channels/2)` (0.25). `short_candidate` — эвристика по
+длительности, не подтверждённый Shorts. Техническая сложность и стоимость производства
+всегда `production_complexity = "unknown"` с ограничениями
+`production_complexity_unknown` и `production_cost_not_inferred_from_title_or_tags`;
+выводы по названию/тегам не делаются.
+
+E. **Market Stability** — окна 24ч/7д/30д. Для каждого окна направление = знак суммы
+изменения публикаций и медианы views/day; `consistency = 100*clamp(0.5 + 0.5*
+(positive-negative)/known, 0, 1)` (вес 0.35). `retention_30d = 100*(0.6*pub_ret +
+0.4*views_ret)` (0.35), где `pub_ret = clamp(cur30/prev30,0,1)` при `prev30>0`, иначе
+`cur30/(cur30+5)`; `views_ret = clamp(cur_views/prev_views,0,1)`. `non_fade =
+100*(1 - fade_risk)` (0.30); fade_risk — среднее доступных сигналов: падение 24ч
+публикаций (0.30), падение publication rate (0.25), падение velocity/доля
+decelerating (0.25), замедление 7d-темпа относительно 30d (0.20). Если в предыдущих
+окнах нет активности, итог ограничивается `stability_no_history_cap = 40`; при
+`fade_risk >= 0.50` итог ограничивается `non_fade` (явные признаки резкого затухания).
+
+F. **Data Confidence (Evidence Confidence)** — 0–1, затем 0–100. Компоненты:
+наблюдения (0.20: `0.6*mean(depth_score) + 0.4*min(1, view_obs/(2*n))`, где
+depth_score = 0/0.25/0.5/0.7/0.85/1 для 0/1/2/3/4/≥5 наблюдений), свежесть (0.15:
+`max(0, 1 - age_hours/24)`), история (0.15: `0.5*min(1, mean_span_hours/24) + 0.5*
+window_history`), независимые каналы (0.15: `min(1, channels/3)`), полнота метаданных
+(0.15: известные поля / 6), channel data (0.10: `0.5*channel_snapshot_coverage +
+0.5*channel_creation_date_coverage`), evaluability (0.10: доля видео с вычисленным
+Outlier-флагом и analytics confidence).
+
+Caps (применяется минимум): нет view-наблюдений `no_view_observations` 0.10; всего <2
+наблюдений `insufficient_observations` 0.20; менее половины видео имеют ≥2 наблюдения
+`partial_observation_depth` 0.50; последний snapshot старше 24ч `stale_snapshots` 0.45;
+метаданные <50% `missing_metadata` 0.40; <2 независимых каналов
+`few_independent_channels` 0.35; нет активности в предыдущих окнах `limited_history`
+0.50; нет channel snapshots `missing_channel_snapshots` 0.75; нет дат создания каналов
+`missing_channel_creation_dates` 0.80.
+
+### Potential Score, Evidence Confidence и итоговый Opportunity Score
+
+```text
+Potential Score  = Σ(component_i * weight_used_i) по доступным A–E,
+                   веса A–E (0.20,0.20,0.20,0.15,0.10) перенормируются на доступные.
+Evidence Confidence = 100 * data_confidence (0..100)
+Raw blended = Σ(component_i * weight_used_i) по всем доступным компонентам,
+              declared weights (0.20,0.20,0.20,0.15,0.10,0.15) перенормируются
+              только при отсутствии необязательных компонентов.
+component_weight_coverage = Σ declared_weight доступных компонентов (0..1)
+coverage_cap = 100 * component_weight_coverage
+opportunity_score = min(Raw blended, confidence_cap, coverage_cap), 0..100
+```
+
+- Обязательные компоненты по умолчанию: `trend_momentum`, `competition_level`,
+  `data_confidence`; минимум доступных potential-компонентов — 2. Иначе
+  `opportunity_score = NULL`, категория `insufficient_data`, причины в
+  `explanation.insufficient_reasons`.
+- Evidence Confidence < 0.50 → cap 55; < 0.65 → cap 70. Evidence Confidence < 0.30 →
+  `opportunity_score = NULL` и `insufficient_data`. Potential Score в этом случае
+  помечается `potential_score_is_confirmed = false`,
+  `potential_score_status = indicative_only_insufficient_evidence`, выводится как
+  `(unconfirmed)` и не показывается как подтверждённая рекомендация.
+- Coverage cap и `exceptional`: пропуск необязательного компонента перенормирует веса, но
+  `coverage_cap` не даёт неполному набору компонентов превысить доступную долю веса;
+  `exceptional` дополнительно требует полного покрытия компонентов
+  (`exceptional_requires_full_coverage = true`). Это снижает несопоставимость групп с
+  разным числом доступных компонентов; `component_weight_coverage`, `weights_used`,
+  `coverage_cap` и `coverage_cap_applied` сохраняются в объяснении.
+- Категории: `exceptional` (score ≥80, confidence ≥0.70, полное покрытие компонентов),
+  `high` (≥65 и ≥0.55), `moderate` (≥45 и ≥0.40), иначе `low`; `insufficient_data` при
+  NULL score или confidence <0.30. Все пороги и веса настраиваются в `OpportunityConfig`.
+- В `explanation` сохраняются объявленные и использованные веса (общие и potential),
+  нормализованные компоненты с raw-деталями, причины отсутствия компонентов,
+  `raw_blended_score`, confidence caps, coverage cap, положительные/отрицательные/
+  недоступные сигналы, ограничения и пороги. Отсутствующие данные не заполняются нулями.
+
+### Классификация каналов (Newcomer Analyzer)
+
+Категории взаимоисключающие, приоритет: `verified_new` → `small_channel` →
+`recently_observed` → `unknown`.
+
+- `verified_new` — дата создания канала известна из последнего
+  `channel_metadata_snapshots` с `captured_at <= as_of`, не позже `as_of`, и возраст
+  ≤ `verified_new_max_age_days` (180). Дата создания никогда не выводится из даты первой
+  публикации видео или первого появления в базе. Для legacy-каналов без metadata history
+  явный исторический `as_of` считает дату неизвестной (текущая строка `channels` не
+  подставляется); обычный расчёт без `as_of` сохраняет legacy-fallback на текущую строку
+  только при полном отсутствии истории. Миграция `0008` не создаёт фиктивную историю
+  задним числом: первая версия появляется при следующем обновлении канала.
+- `small_channel` — есть channel snapshot с `captured_at <= as_of` и известным
+  `subscriber_count <= small_channel_max_subscribers` (100 000, явный настраиваемый
+  порог). Без subscriber snapshot канал не считается маленьким, NULL не заменяется нулём.
+- `recently_observed` — канал впервые появился в нашей базе (min из `channels.created_at`,
+  первых channel/video metadata snapshots ≤ `as_of`) не позднее
+  `recently_observed_max_days` (30) назад. Это **не** подтверждённо новый канал.
+- `unknown` — данных недостаточно/не соответствует порогам.
+
+Для каждой категории отдельно считаются каналы, видео, медиана просмотров, Outlier-видео,
+доля успешных видео (`outlier == True` относительно собственного baseline канала/формата),
+доля успешных каналов, каналы с повторяющимися Outlier-публикациями (≥2), динамика
+views/day current vs previous и медианы. Категории не смешиваются в одну метрику.
+
+### Историческая точность и provenance Opportunity Engine
+
+- `OpportunityEngine.calculate(as_of)` вызывает Trend Engine с тем же `as_of`; видео с
+  `published_at > as_of`, video snapshots/metadata snapshots с `captured_at > as_of`,
+  channel snapshots и channel metadata snapshots с `captured_at > as_of` не используются.
+  Metadata канала (`title`, `published_at`, `country`) ищется в
+  `channel_metadata_snapshots <= as_of`; ретроактивное изменение `channels.published_at`
+  после `as_of` не меняет исторический Opportunity Score и fingerprint.
+- В `opportunity_runs` сохраняются `as_of`, `calculated_at`, `algorithm_version`,
+  `trend_run_id`, `analytics_run_id`, `parameters`, `input_fingerprint`, `trend_ids`,
+  `snapshot_ids` (video snapshots), `metadata_snapshot_ids`, `channel_snapshot_ids`,
+  `channel_metadata_snapshot_ids`, счётчики и `limitations`. В `opportunities` —
+  `trend_id`, `trend_key`, label, scores, components, declared/used weights,
+  explanation, raw metrics (включая полный конкурентный и newcomer-анализ) и
+  limitations.
+- `run_key = sha256(as_of, algorithm_version, parameters, input_fingerprint)`;
+  `input_fingerprint` включает `trend_run.run_key`, `explicit_as_of`, релевантные
+  channel rows (`created_at <= as_of`), channel metadata snapshots и channel snapshots
+  только `<= as_of`. Повторный расчёт идемпотентен; новые будущие данные не меняют
+  прошлый run; разные параметры создают отдельный run.
+- `opportunity_score_history` хранит score, potential, confidence, категорию,
+  компоненты, веса, объяснение и ограничения для каждой opportunity; история по
+  `trend_key` позволяет отслеживать изменение Opportunity Score во времени.
+- `channel_metadata_snapshots` — отдельная история версий метаданных каналов (по аналогии
+  с `video_metadata_snapshots`), записывается Repository при изменении эффективных
+  метаданных (`title`, `published_at`, `country`), дедуплицируется по значению и не
+  перезаписывает прошлые версии.
+
+## Настройка AI Analyst (этап 6)
+
+AI отключён по умолчанию (`AI_ENABLED=false`, effective provider `disabled`) и не
+выполняет сетевых запросов. Детерминированные Evidence Builder, Metadata Intelligence,
+Trend Explainer, Concept Generator и экспорт работают без ключей и без затрат.
+
+Секреты читаются только из переменных окружения (не из `.env`, не из БД и не из
+репозитория), хранятся как `SecretStr` и редактируются в ошибках/логах/`repr`.
+
+```powershell
+# OpenAI-compatible провайдер (пример переменных окружения, не коммитить секреты)
+$env:AI_ENABLED="true"
+$env:AI_PROVIDER="openai_compatible"   # disabled | openai_compatible | local
+$env:AI_BASE_URL="https://your-provider.example/v1"
+$env:AI_API_KEY="<your-key>"
+$env:AI_MODEL="<your-model>"
+$env:AI_ANALYSIS_LANGUAGE="en"         # ru | en | trend
+$env:AI_CONCEPT_LANGUAGE="en"          # ru | en | trend | same_as_analysis
+
+# Локальный OpenAI-compatible endpoint (сервер не запускается автоматически)
+$env:AI_PROVIDER="local"
+$env:AI_BASE_URL="http://127.0.0.1:11434/v1"
+$env:AI_MODEL="local-model"
+```
+
+Проверка без сетевого запроса:
+
+```powershell
+python main.py ai config
+python main.py ai provider
+```
+
+### Бюджеты AI
+
+Значения по умолчанию (UTC):
+
+| Лимит | Daily | Per-run |
+|---|---:|---:|
+| Requests | 50 | 10 |
+| Input tokens | 200000 | 50000 |
+| Output tokens | 100000 | 25000 |
+| Cost | не задан | не задан |
+
+Дополнительные переменные: `AI_DAILY_MAX_REQUESTS`, `AI_DAILY_MAX_INPUT_TOKENS`,
+`AI_DAILY_MAX_OUTPUT_TOKENS`, `AI_RUN_MAX_REQUESTS`, `AI_RUN_MAX_INPUT_TOKENS`,
+`AI_RUN_MAX_OUTPUT_TOKENS`, `AI_MAX_OUTPUT_TOKENS` (обязательно
+`max_output_tokens <= run_max_output_tokens <= daily_max_output_tokens`),
+`AI_TIMEOUT_SECONDS`, `AI_MAX_RETRIES`, `AI_TEMPERATURE`,
+`AI_BUDGET_TIMEZONE` (по умолчанию `UTC`), `AI_TOKEN_RESERVATION_MODE`
+(`byte_upper_bound` по умолчанию или `provider_tokenizer` только с реально переданным
+tokenizer), `AI_INPUT_OVERHEAD_TOKENS`, `AI_ORIGINALITY_SIMILARITY_THRESHOLD` (0.30),
+`AI_ORIGINALITY_MIN_CORPUS` (5).
+
+Денежный лимит включается только при явном указании всех трёх параметров:
+`AI_PRICE_INPUT_PER_MILLION`, `AI_PRICE_OUTPUT_PER_MILLION`, `AI_COST_CURRENCY`;
+дополнительно можно задать `AI_DAILY_MAX_COST` и `AI_RUN_MAX_COST`. Без цен/валюты
+стоимость не выдумывается и остаётся `NULL` (`cost_status=not_configured`).
+
+Budget Guard хранит ledger в `ai_llm_calls`: перед каждым запросом резервирует бюджет
+в атомарной SQLite-транзакции (`BEGIN IMMEDIATE`), повторные/параллельные процессы не
+могут превысить лимит. Timeout/network/5xx после возможной отправки переводят запись в
+`expired_consumed` (резерв не возвращается автоматически); поздний ответ обновляет ту
+же запись и фиксирует overrun. Cache hit бюджет не расходует.
+
+### Экспорт и backup
+
+```powershell
+python main.py ai export --analysis-id 1 --format json --output reports/analysis_1.json
+python main.py ai export --run-id 1 --format markdown --output reports/analysis_1.md
+python main.py ai backup --kind database --output data/backups/manual.sqlite
+python main.py ai backup --kind stage6 --output data/backups/stage6_before_downgrade.sqlite
+```
+
+`ai backup` не выполняет downgrade и не изменяет рабочую БД; backup проверяется на
+SQLite integrity, schema version, полную схему таблиц/колонок/индексов/FK/UNIQUE/CHECK,
+количество строк и контрольные суммы. Восстановление и безопасный порядок операций:
+см. [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+## Настройка мониторинга (этап 7)
+
+Мониторинг использует официальный Telegram Bot API long polling и существующие
+YouTube-настройки/лимиты. Токен и Chat ID задаются в `.env` или process environment;
+токен не выводится в CLI, логах, состоянии и ошибках. Управление принимается только от
+`TELEGRAM_ALLOWED_CHAT_IDS`.
+
+```powershell
+# .env (не коммитить)
+TELEGRAM_BOT_TOKEN=123456789:replace-with-BotFather-token
+TELEGRAM_ALLOWED_CHAT_IDS=123456789
+# Опционально: только для Telegram (http/https/socks5/socks5h), пусто = напрямую
+TELEGRAM_PROXY_URL=
+MONITOR_INTERVAL_MINUTES=30
+MONITOR_ENABLED_BY_DEFAULT=false
+
+python main.py monitor
+```
+
+После запуска отправь боту `/start`; `/stop` останавливает циклы, оставляя бота
+доступным для команд. При недоступности `api.telegram.org` укажи доступный с этого
+компьютера прокси в `TELEGRAM_PROXY_URL` (формат и примеры — в `.env.example` и
+[docs/MONITORING.md](docs/MONITORING.md)); прокси применяется только к Telegram.
+Основные пороги (полный список — в `.env.example` и
+[docs/MONITORING.md](docs/MONITORING.md)):
+
+| Переменная | По умолчанию | Назначение |
+|---|---:|---|
+| `ALERT_VIRAL_MIN_CONFIDENCE` | 0.60 | минимальная Data Confidence для Viral Alert |
+| `ALERT_VIRAL_MIN_VELOCITY_PER_HOUR` | 100 | минимальная velocity/ч |
+| `ALERT_TREND_STATUSES` | emerging,growing | статусы трендов для алерта |
+| `ALERT_TREND_MIN_SCORE` | 55 | минимальный Trend Score |
+| `ALERT_TREND_MIN_CONFIDENCE` | 0.50 | минимальная Data Confidence тренда (0–1) |
+| `ALERT_OPPORTUNITY_CATEGORIES` | high,exceptional | категории Opportunity Alert |
+| `ALERT_OPPORTUNITY_MIN_SCORE` | 65 | минимальный Opportunity Score |
+| `ALERT_OPPORTUNITY_MIN_CONFIDENCE` | 0.55 | минимальная Evidence Confidence (0–1) |
+| `ALERT_REPEAT_COOLDOWN_MINUTES` | 360 | минимальный интервал повторного алерта |
+| `ALERT_REPEAT_MIN_VIEWS_GROWTH_PCT` | 50 | существенный рост просмотров для повтора |
+| `ALERT_REPEAT_MIN_VELOCITY_CHANGE_PCT` | 50 | существенное изменение velocity |
+| `ALERT_RETRY_BASE_SECONDS` / `MAX` | 60 / 3600 | backoff повторной отправки Telegram |
+
+Создание бота через BotFather, получение Chat ID, лимиты бесплатной инфраструктуры,
+восстановление после перезапуска и troubleshooting: [docs/MONITORING.md](docs/MONITORING.md).
+
 ## Надёжность API-клиента
 
 Настраивается через `.env`: `REQUEST_TIMEOUT_SECONDS` (20), `MAX_RETRIES` (3),
@@ -673,7 +1208,7 @@ Run #12 [discover] status=partial, errors=1
 
 ## База данных
 
-SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0006` (`alembic_version`).
+SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0011` (`alembic_version`).
 
 | Таблица | Назначение |
 |---|---|
@@ -681,6 +1216,7 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0006` (`alembic_ve
 | `videos` | Метаданные и признаки видео; счётчиков и `subscriber_count` нет |
 | `video_snapshots` | Сырые измерения видео; NULL при отсутствии |
 | `channel_snapshots` | Сырые измерения канала; NULL при отсутствии |
+| `channel_metadata_snapshots` | История версий метаданных канала: `captured_at`, `title`, `published_at`, `country`, `run_id`; без фиктивной истории для старых строк |
 | `video_metadata_snapshots` | История версий метаданных видео: `captured_at`, `format`, языки, `category_id`, `duration_seconds`, `title`, `tags`, `channel_id`, `run_id` |
 | `search_queries` | Настраиваемые поисковые профили |
 | `search_runs` | Выполнение поискового профиля: запрос, страницы, статус, ошибка |
@@ -693,6 +1229,19 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0006` (`alembic_ve
 | `trends` | Обнаруженная тематическая группа: ключ, метка, статус, Trend Score и компоненты, объяснение, оконные метрики, распределения |
 | `trend_group_videos` | Состав группы и исторические доказательства: видео, канал, метаданные, similarity, matched keywords/tags/signals, метрики Analytics |
 | `trend_score_history` | История Trend Score: `trend_key`, `as_of`, score, статус, компоненты, веса, объяснение, ограничения |
+| `opportunity_runs` | Запуск Opportunity Engine: `run_key`, `as_of`, версия, `trend_run_id`, `analytics_run_id`, параметры, fingerprint, использованные trend/video/metadata/channel snapshot IDs и `channel_metadata_snapshot_ids`, ограничения |
+| `opportunities` | Opportunity для тренда: категория, Opportunity/Potential/Evidence Confidence, компоненты, declared/used weights, объяснение, raw metrics, ограничения |
+| `opportunity_score_history` | История Opportunity Score: `trend_key`, `as_of`, score, potential, confidence, категория, компоненты, веса, объяснение |
+| `ai_runs` | Stage 6.1: запуск AI Analyst на одну цель (`run_key` + `attempt`, параметры, провайдер/модель, usage, стоимость `Numeric(18,6)`) |
+| `ai_analyses` | Stage 6.1: результат анализа (summary, confidence, result, provenance, limitations), 1:1 к `ai_runs` |
+| `ai_concepts` | Stage 6.1: канонические концепции с языкозависимым `concept_key`, priority, similarity warning, ручной review |
+| `ai_analysis_concepts` | Stage 6.1: связь many-to-many analyses ↔ concepts со снимком на момент анализа |
+| `ai_llm_calls` | Stage 6.1: ledger вызовов/резерваций бюджета (reserved/actual usage, статусы, expired_consumed, overrun, reconciliation) |
+| `monitor_state` | Stage 7: singleton-состояние мониторинга (active, last/next cycle, ошибки, квота, non-secret настройки) |
+| `monitor_cycles` | Stage 7: журнал циклов (статус, counts, quota_exhausted, YouTube/Telegram ошибки, summary) |
+| `monitor_alerts` | Stage 7: история и очередь доставок алертов по event/chat (pending/sent, attempts, backoff, ошибки) |
+| `monitor_alert_state` | Stage 7: дедупликация по `alert_key` (последний sent, metrics, cooldown, total_sent) |
+| `telegram_updates` | Stage 7: обработанные `update_id` Telegram (защита от повторного исполнения команд) |
 | `alembic_version` | Версия схемы |
 
 Сырые snapshots и расчётные таблицы разделены: analytics только читает snapshots и
@@ -716,18 +1265,78 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0006` (`alembic_ve
   фиктивных тегов) и таблицы `trend_runs`, `trends`, `trend_group_videos`,
   `trend_score_history`. Существующие таблицы и данные не переписываются; новые
   таблицы создаются пустыми.
+- `0007` — Stage 5: таблицы `opportunity_runs`, `opportunities`,
+  `opportunity_score_history`. Существующие таблицы и данные не переписываются; новые
+  таблицы создаются пустыми; миграции `0001–0006` не изменялись.
+- `0008` — Stage 5 audit: таблица `channel_metadata_snapshots` (история метаданных
+  каналов) и колонка `opportunity_runs.channel_metadata_snapshot_ids`. Существующие
+  каналы и расчёты не переписываются; фиктивная история задним числом не создаётся;
+  миграции `0001–0007` не изменялись.
+- `0009` — Stage 6.1: таблицы `ai_runs`, `ai_analyses`, `ai_concepts`,
+  `ai_analysis_concepts`, `ai_llm_calls`. Только новые таблицы Stage 6; таблицы и данные
+  Stage 1–5 не изменяются. `downgrade 0009 → 0008` удаляет Stage 6 таблицы/данные, но
+  сохраняет Stage 1–5; перед downgrade предусмотрен проверяемый backup
+  (`discovery.ai.backup.create_stage6_backup`); миграции `0001–0008` не изменялись.
+- `0010` — Stage 6.2/final audit: DB CHECK constraints для ledger и денежных границ
+  (`ai_llm_calls`: status, неотрицательность, Numeric(18,6) money range, actual >=
+  reserved, overrun consistency, state consistency; `ai_runs.estimated_cost` range).
+  Данные и таблицы Stage 1–6 не переписываются; миграции `0001–0009` не изменялись.
+- `0011` — Stage 7: новые таблицы `monitor_state`, `monitor_cycles`, `monitor_alerts`,
+  `monitor_alert_state`, `telegram_updates`. Существующие таблицы/данные Stage 1–6 не
+  изменяются; `downgrade 0011 → 0010` удаляет только таблицы мониторинга, сохраняя
+  историю Stage 1–6. Миграции `0001–0010` не изменялись.
 
 ```powershell
 .\.venv\Scripts\python.exe -m alembic upgrade head
-.\.venv\Scripts\python.exe -m alembic current      # 0006 (head)
+.\.venv\Scripts\python.exe -m alembic current      # 0011 (head)
 .\.venv\Scripts\python.exe -m alembic check
 ```
 
-Перед миграцией рабочей базы делай резервную копию файла БД. `downgrade` ниже `0006`
-удаляет таблицы трендов и колонку `video_metadata_snapshots.tags`; ниже `0005` —
-историю метаданных и поля `video_metrics`; ниже `0004` — таблицы аналитики; ниже
-`0003` — поля/таблицы Stage 2; ниже `0002` — историю каналов и `collection_runs`.
-Сырые snapshots видео при откате `0006`/`0005`/`0004` сохраняются.
+Перед миграцией рабочей базы используй проверяемый backup
+(`python main.py ai backup --kind database --output ...` или
+`discovery.ai.backup.create_database_backup`). `downgrade` ниже `0010` удаляет CHECK
+constraints ledger; ниже `0009` — таблицы AI Analyst; ниже `0008` удаляет историю
+метаданных каналов и колонку `channel_metadata_snapshot_ids`; ниже `0007` удаляет
+таблицы Opportunity Engine; ниже `0006` удаляет таблицы трендов и колонку
+`video_metadata_snapshots.tags`; ниже `0005` — историю метаданных видео и поля
+`video_metrics`; ниже `0004` — таблицы аналитики; ниже `0003` — поля/таблицы Stage 2;
+ниже `0002` — историю каналов и `collection_runs`. `downgrade` ниже `0011` удаляет
+таблицы мониторинга (история алертов/состояние мониторинга), ниже `0010` удаляет CHECK
+constraints ledger; ниже `0009` — таблицы AI Analyst; ниже `0008` удаляет историю
+метаданных каналов и колонку `channel_metadata_snapshot_ids`; ниже `0007` удаляет
+таблицы Opportunity Engine; ниже `0006` удаляет таблицы трендов и колонку
+`video_metadata_snapshots.tags`; ниже `0005` — историю метаданных видео и поля
+`video_metrics`; ниже `0004` — таблицы аналитики; ниже `0003` — поля/таблицы Stage 2;
+ниже `0002` — историю каналов и `collection_runs`. Сырые snapshots видео, каналы,
+тренды и данные Stage 1–6 при откате Stage 7 сохраняются. Downgrade рабочей БД не
+выполняй; проверяй downgrade/upgrade только на временной копии.
+
+## Backup, восстановление и типичные ошибки
+
+- Универсальный backup перед миграцией: `python main.py ai backup --kind database
+  --output data/backups/pre_migration.sqlite` (или
+  `discovery.ai.backup.create_database_backup`). Проверяются SQLite integrity, schema
+  version, таблицы/строки/контрольные суммы; WAL-источник читается через SQLite backup
+  API без удаления source sidecars.
+- Backup перед downgrade Stage 6: `--kind stage6` / `create_stage6_backup` дополнительно
+  проверяет полную схему Stage 6 (`0009`/`0010`): таблицы, колонки/типы, индексы, FK,
+  UNIQUE/CHECK, counts/checksums. Фиктивная схема из одних имён таблиц отклоняется.
+- Восстановление: остановить CLI-процессы, скопировать backup-файл на отдельный путь,
+  открыть его как SQLite БД (проверить `PRAGMA integrity_check` / `foreign_key_check`),
+  при необходимости обновить `DATABASE_PATH`; рабочую БД не перезаписывать без
+  предварительного backup. Подробнее — `docs/OPERATIONS.md`.
+- Типичные ошибки:
+  - `YouTube API key is missing` — заполнить `YOUTUBE_API_KEY` в `.env`/env или
+    использовать офлайн-команды (`migrate`, `analytics`, `trends`, `opportunities`,
+    `report`, `ai ...`);
+  - `AI configuration error` — проверить `python main.py ai config`, лимиты
+    `max_output_tokens <= run <= daily`, пары цен/валюты, URL/модель/ключ провайдера;
+  - provider `rate_limited`/`timeout`/`5xx` — запуск продолжится в deterministic fallback,
+    а ledger покажет `rate_limited`/`expired_consumed`; проверить `ai usage`/`ai budget`;
+  - `no such table`/schema mismatch — выполнить `python main.py migrate` и
+    `alembic current`/`alembic check`;
+  - `Trend/Opportunity not found` — сначала выполнить `analytics`, `trends`,
+    `opportunities` на нужном `as_of`.
 
 ## Ограничения YouTube API и текущей реализации
 
@@ -794,6 +1403,90 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0006` (`alembic_ve
     распространение оценивается по историческим `channel_id` публикаций;
   - накопление большого числа `analytics_runs`/`trend_runs` требует очистки/архивации
     в следующих этапах.
+- Opportunity Engine:
+  - Opportunity Score — ранжирование по имеющимся сигналам, а не прогноз виральности,
+    дохода или гарантия успеха; `outlier`/`rapid_growth` относительно собственного
+    baseline канала не гарантируют повторяемость;
+  - каналы классифицируются только по доступным данным: дата создания берётся из
+    исторических `channel_metadata_snapshots <= as_of`; для legacy-каналов без истории
+    явный исторический `as_of` не подставляет текущую строку `channels`, а обычный
+    расчёт без `as_of` использует текущую строку только при полном отсутствии истории;
+    без subscriber snapshot канал не считается маленьким; порог
+    `small_channel_max_subscribers = 100000` — явный конфигурируемый порог, а не
+    универсальная истина;
+  - `channels.created_at` и `first_observed_at` используются только для категории
+    `recently_observed` (первое появление в базе), а не как дата создания канала;
+  - `recently_observed` означает первое появление в нашей базе и не равно новому каналу;
+    недавно обнаруженные каналы не учитываются в Newcomer Success;
+  - Outlier/повторяемость зависят от накопленной истории snapshots и baseline (минимум
+    5 peers); у новых каналов и нишевых форматов часто недостаточно данных — тогда
+    `newcomer_success = NULL` (недоступность измерения, не неудача), веса перенормируются,
+    а Evidence Confidence снижается; перспективный молодой тренд не исключается из
+    рейтинга, но ограничивается coverage/confidence caps;
+  - Competition view shares/HHI/top-3 считаются только по period views за 30-дневное
+    окно (или нормированным двум snapshots внутри окна); при отсутствии period-view
+    истории концентрация просмотров = NULL с перенормировкой весов, lifetime views не
+    подставляются. Для очень короткой истории (`< competition_min_views_span_hours`)
+    period views не экстраполируются;
+  - при неполном наборе компонентов `coverage_cap = 100 * component_weight_coverage`
+    ограничивает итоговый Opportunity Score, а `exceptional` требует полного покрытия
+    компонентов; результаты с разным набором компонентов следует сравнивать с учётом
+    `component_weight_coverage`, `weights_used`, `coverage_cap` и Evidence Confidence;
+  - Entry Accessibility использует только наблюдаемые метаданные; техническая сложность
+    и стоимость производства не выводятся из названия/тегов и остаются `unknown`;
+  - `format = short_candidate` — эвристика по длительности, не подтверждённый Shorts;
+  - Market Stability опирается на равные окна 24ч/7д/30д; при отсутствии предыдущей
+    активности применяется `stability_no_history_cap=40`, при сильном fade risk итог
+    ограничивается `non_fade`; это не прогноз будущего спроса;
+  - Data Confidence — качество данных, а не вероятность успеха; caps и низкий confidence
+    могут сделать `opportunity_score = NULL` даже при высоком Potential Score; такой
+    Potential Score помечается `(unconfirmed)` и не является подтверждённой рекомендацией;
+  - `opportunities` создаёт новый `opportunity_runs` при каждом новом `as_of`,
+    параметрах или fingerprint; старые расчёты не перезаписываются; накопление большого
+    числа запусков потребует очистки/архивации в следующих этапах;
+  - `Trend Score`/`Opportunity Score` сами по себе не генерируют идеи роликов: это
+    задача Stage 6 AI Analyst (Concept Generator на основе метаданных-паттернов);
+  - Opportunity Engine теперь передаёт в Data Confidence только snapshots видео
+    текущего тренда (устранено O(trends × videos) сканирование и попадание чужих
+    snapshot ID в provenance); это не меняет формулу компонента.
+- AI Analyst:
+  - выводы основаны на метаданных и статистике, а не на содержании видео: сюжет,
+    монтаж, визуальная механика, юмор, сценарий и производственный процесс не
+    определяются; `production_method` остаётся `unknown`;
+  - `audience_fit` остаётся `NULL`, аудитория — только гипотеза;
+  - `Priority Score` — приоритет тестирования, не вероятность успеха; ожидаемые
+    просмотры, доход, RPM и стоимость не оцениваются;
+  - OriginalityGuard сравнивает только текст (n-граммы) и не гарантирует юридическую или
+    концептуальную оригинальность;
+  - LLM не может назначать себе grounding validity/confidence; при недоступности или
+    ошибке провайдера используется детерминированный fallback, а ошибка/бюджетный лимит
+    фиксируются в `ai_errors` и model metadata;
+  - реальные AI-запросы не выполняются, пока явно не включены `AI_ENABLED=true` и
+    валидный провайдер; денежный лимит без явных цен не рассчитывается;
+  - локальный quota guard YouTube остаётся предварительным внутри процесса;
+    межпроцессная атомарность для YouTube квоты не поддерживается (в отличие от AI Budget
+    Guard, который использует SQLite-транзакции).
+- Локальный мониторинг + Telegram (Stage 7):
+  - мониторинг работает только пока запущен процесс `python main.py monitor` и компьютер
+    не спит; VPS/облачный scheduler/Telegram-инфраструктура не используются;
+  - Telegram Bot API бесплатен, но требует интернет и валидный токен; при недоступности
+    Telegram алерты остаются в очереди `monitor_alerts` и повторяются с backoff, а
+    мониторинг продолжает работать;
+  - уведомления основаны на метаданных/статистике Stage 3–5, а не на просмотре
+    видеоконтента; это не прогноз виральности/дохода;
+  - стартовый health-check YouTube расходует один `videos.list` вызов (учитывается в
+    `collection_runs` как `monitor_check` и локальном quota guard);
+  - SQLite — один writer: не запускай одновременно несколько пишущих CLI-процессов;
+    защита от второго `monitor` реализована lock-файлом, но YouTube quota guard не
+    распределённый между разными командами;
+  - `TELEGRAM_ALLOWED_CHAT_IDS` — единственный барьер доступа к управлению; используй
+    приватный чат/личный Chat ID и не добавляй посторонних;
+  - `TELEGRAM_PROXY_URL` применяется только к Telegram Bot API (HTTP/HTTPS/SOCKS5);
+    прокси должен быть доступен с компьютера мониторинга, его URL/логин/пароль не
+    выводятся в CLI/логи/ошибки и не сохраняются в БД;
+  - реальные Telegram/YouTube запросы не проверялись live в тестах/аудите: все
+    автоматические тесты используют mock/fake API, реальный запуск требует
+    пользовательских `TELEGRAM_BOT_TOKEN` и `YOUTUBE_API_KEY`.
 
 ## Тестирование
 
@@ -817,11 +1510,60 @@ CLI-фильтры/сортировки/пустая БД, миграции `000
 недостаточная история, отсутствующие метаданные, исключение будущих video/metadata
 snapshots при `as_of`, идемпотентность повторного расчёта, CLI без API-ключа, детали
 тренда и миграция `0006`; `alembic check`.
+Дополнительно покрыт Opportunity Engine: HHI/концентрация/топ-3 доли и Competition Level,
+отсутствующие channel snapshots без подмены нулями, разделение `verified_new` /
+`small_channel` / `recently_observed` / `unknown` и приоритеты классификации, Newcomer
+Success (включая исключение `recently_observed` и отсутствие evaluable-результатов), Entry
+Accessibility (только метаданные, `production_complexity=unknown`), Market Stability
+(устойчивый рост vs всплеск без истории vs резкое затухание), Data Confidence и caps,
+Trend Momentum, Potential Score, перенормировка весов при отсутствии компонентов,
+недостаточная история, ограничение/обнуление итогового балла при низкой достоверности,
+исторический `as_of` с исключением будущих video/metadata/channel snapshots, идемпотентность,
+история Opportunity Score, миграция `0006 → 0007`, CLI без API-ключа (список, фильтры,
+сортировка, детали, пустая БД, некорректные опции).
+Дополнительно покрыт аудит Stage 5: period views вместо lifetime views и нормировка
+частичного интервала, отсутствие period-view истории без подмены lifetime, разделение
+неизмеримого NULL и измеренного нулевого успеха, `unavailable_signals` вместо
+негативных сигналов, ретроактивное изменение `channels.published_at` и channel metadata
+без влияния на исторический score, отсутствие фиктивной истории каналов, legacy-fallback
+только для обычного расчёта, дедупликация `channel_metadata_snapshots`, coverage cap и
+ограничение `exceptional` полным покрытием, маркировка неподтверждённого Potential Score,
+миграции `0006 → 0007 → 0008`; все тесты без реальных API-запросов.
+Stage 6.1 и Stage 6 AI Analyst: конфигурация (disabled по умолчанию, env-only секреты,
+лимиты, Decimal-цены), полиморфные claims/JSON roundtrip, строгие projections,
+Decimal/Numeric(18,6), BudgetReservation инварианты и DB CHECK, Evidence Builder с
+as_of-изоляцией и fingerprint, Metadata Intelligence (n>=5/channels>=2, insufficient
+history не подтверждает паттерны), Confidence/Grounding (включая semantic unit abuse и
+invalid в знаменателе), Multi-Source (Jaccard 0.30/containment 0.60/CJK), Trend
+Explainer, Concept Generator, OriginalityGuard, Idea Prioritizer, провайдеры (Fake,
+OpenAI-compatible mock HTTP, Local, Disabled, retry, malformed JSON, redaction), Budget
+Guard (конкуренция нескольких SQLite-соединений, UTC rollover, expired/late/duplicate
+callbacks, overrun, отсутствие цен, ledger после удаления run), persistence/cache/
+regeneration, JSON/Markdown export, CLI, backup/restore.
+
+Финальный аудит Stage 1–6 добавил: полный end-to-end сценарий Collector → mock API → snapshots →
+Analytics → Trends → Opportunities → Evidence → Metadata → Multi-Source → Explainer →
+Grounding → Concepts → Originality → Priority → persist/cache/regenerate/export/CLI;
+regression-тесты на утечку future snapshot IDs/метаданных в Evidence и report,
+недостаточную историю success-меток, сохранение метаданных при неполном повторном API-
+ответе, backup restore на отдельную БД, multi-connection Budget Guard. Все тесты
+используют временные БД и не выполняют реальных YouTube/AI-запросов.
+
+Stage 7 покрыт тестами: миграция `0010 ↔ 0011` с сохранением данных и новые таблицы,
+конфигурация/секреты/lock, официальный Telegram-клиент (long polling, errors, redaction),
+Alert Engine (Viral/Trend/Opportunity, пороги, unknown vs 0, cooldown/повтор при
+существенном изменении), authorization Chat ID, dedupe update_id, команды `/start`,
+`/stop`, `/status`, `/help`, `/last`, `/stats` без перезапуска, полный цикл
+Collector→Analytics→Trends→Opportunities→Alerts→Telegram на fake API, остановка/запуск
+loop, защита от одновременных циклов, повторная отправка после временной ошибки Telegram,
+ошибки YouTube API и исчерпание квоты с уведомлением, перезапуск с сохранённой историей
+и отсутствием повторной отправки старых находок. Реальные Telegram/YouTube запросы в
+тестах не выполняются.
 
 ## Структура
 
 ```text
-main.py                         CLI: сбор, queries, analytics, trends, report, runs
+main.py                         CLI: сбор, queries, analytics, trends, opportunities, report, runs, ai ...
 discovery/
   config.py                     Pydantic Settings
   timeutils.py, redaction.py    UTC и удаление секретов
@@ -840,16 +1582,60 @@ discovery/
     scoring.py                  окна 24h/7d/30d, компоненты, Trend Score, статусы
     selection.py                фильтры/сортировка списка трендов
     engine.py                   TrendEngine: as_of, fingerprint, идемпотентность, детали
+  opportunities/
+    config.py                   OpportunityConfig: веса, пороги категорий, caps, классификация каналов
+    competition.py              CompetitionAnalyzer: HHI, доли топ-3, распределение, участники
+    newcomers.py                NewcomerAnalyzer: verified_new/small_channel/recently_observed/unknown
+    components.py               Trend Momentum, Newcomer Success, Entry, Stability, Data Confidence
+    scoring.py                  Potential Score, Evidence Confidence, Opportunity Score, категории, сигналы
+    selection.py                фильтры/сортировка списка возможностей
+    engine.py                   OpportunityEngine: as_of, fingerprint, идемпотентность, история, детали
+  ai/
+    config.py                   AIConfig/AIProviderConfig: disabled default, провайдеры, лимиты, Decimal-цены
+    contracts.py                Pydantic-контракты Stage 6 (AIRequest/Response, AnalysisResult, Concept, Budget...)
+    evidence.py                 Evidence Builder, as_of-фильтрация, provenance, fingerprint
+    metadata_intelligence.py    детерминированный анализ заголовков/видео/каналов и паттернов
+    confidence.py, grounding.py Confidence System и независимая проверка grounding
+    multi_source.py             Union-Find, Jaccard/containment, CJK bigrams
+    trend_explainer.py          Trend Explainer (deterministic + grounded LLM additions)
+    concepts.py                 Concept Generator
+    originality.py              OriginalityGuard
+    prioritizer.py              Idea Prioritizer
+    providers.py                Disabled/Fake/OpenAI-compatible/Local провайдеры
+    budget.py                   persistent атомарный Budget Guard
+    service.py                  pipeline, cache, persistence, regeneration, export service
+    export.py                   JSON/Markdown отчёты
+    backup.py                   create_database_backup / create_stage6_backup / verify_stage6_backup
+    content.py                  interface-only Content Intelligence (без анализа контента)
+  monitoring/
+    config.py                   MonitoringSettings: Telegram, интервал, пороги алертов, cooldown/retry
+    telegram.py                 официальный Bot API клиент: getMe/getUpdates long polling/sendMessage
+    bot.py                      TelegramPoller: long polling, авторизация chat ID, dedupe update_id, backoff
+    alerts.py                   Alert Engine для Viral/Trend/Opportunity + форматирование сообщений
+    store.py                    состояние, циклы, история/очередь алертов, dedupe state, Telegram updates
+    lock.py                     межпроцессный lock-файл (Windows msvcrt / POSIX fcntl)
+    runtime.py                  MonitorRuntime: /start /stop, цикл Collector→Analytics→Trends→Opportunities→Alerts
   database/                     ORM, Repository, сессии, миграции
 alembic/versions/               0001 legacy, 0002 normalized, 0003 collector, 0004 analytics,
-                                0005 metadata history, 0006 trend discovery
-tests/                          pytest + mock API + analytics/trends fixtures
+                                0005 metadata history, 0006 trend discovery,
+                                0007 opportunity engine, 0008 channel metadata history,
+                                0009 AI Analyst foundation, 0010 AI ledger CHECK constraints,
+                                0011 local monitoring + Telegram
+docs/OPERATIONS.md               безопасный первый запуск, эксплуатация, backup/restore, диагностика
+docs/MONITORING.md               BotFather, Chat ID, .env, команды, алерты, перезапуск и ограничения
+tests/                          pytest + mock API + end-to-end/audit/regression fixtures
 logs/                           зарезервировано
 ```
 
 ## Следующие этапы (не реализованы)
 
-- Финальный Opportunity Score 0–100 с весами, Channel Growth/Repeatability, AI Analyst,
-  Telegram Bot, APScheduler и подготовка к VPS.
+- Web Dashboard, APScheduler/автоматический запуск, подготовка к VPS/распределённой
+  инфраструктуре (сейчас мониторинг локальный и работает, пока запущен процесс
+  `python main.py monitor`).
+- Content Intelligence (реальные транскрипты/файлы/лицензированные материалы) и
+  мультимодальный AI.
+- Автоматические прогнозы дохода/RPM/просмотров сознательно не реализованы.
 
-Реальные запросы к YouTube API при разработке и тестировании этапов 3, 3.1 и 4 не выполнялись.
+Реальные запросы к YouTube API и AI API, а также реальные Telegram-сообщения при
+разработке, тестировании и аудите не выполнялись: мониторинг проверен только через
+fake/mock Telegram и YouTube API.

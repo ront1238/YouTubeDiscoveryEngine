@@ -16,7 +16,11 @@ from discovery.database import (
     ChannelSnapshot,
     ChannelStats,
     CollectionRun,
+    ChannelMetadataSnapshot,
     Database,
+    Opportunity,
+    OpportunityRun,
+    OpportunityScoreHistory,
     Repository,
     SearchQuery,
     SearchRun,
@@ -147,7 +151,7 @@ def _assert_aware_utc(value):
 def test_upgrade_clean_database_creates_normalized_schema(tmp_path):
     path = tmp_path / "clean.db"
     url = sqlite_url(path)
-    assert get_head_revision() == "0006"
+    assert get_head_revision() == "0011"
 
     upgrade_database(url)
     db = Database(url)
@@ -171,8 +175,22 @@ def test_upgrade_clean_database_creates_normalized_schema(tmp_path):
             "trends",
             "trend_group_videos",
             "trend_score_history",
+            "opportunity_runs",
+            "opportunities",
+            "opportunity_score_history",
+            "channel_metadata_snapshots",
+            "ai_runs",
+            "ai_analyses",
+            "ai_concepts",
+            "ai_analysis_concepts",
+            "ai_llm_calls",
+            "monitor_state",
+            "monitor_cycles",
+            "monitor_alerts",
+            "monitor_alert_state",
+            "telegram_updates",
         }
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
 
         video_columns = {col["name"] for col in inspector.get_columns("videos")}
         assert "subscriber_count" not in video_columns
@@ -251,7 +269,7 @@ def test_upgrade_is_idempotent_on_clean_database(tmp_path):
     upgrade_database(url)
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM videos")).scalar_one() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM search_queries")).scalar_one() == 12
@@ -267,7 +285,7 @@ def test_upgrade_existing_legacy_database_preserves_and_normalizes_data(tmp_path
 
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             channels = {c.channel_id: c for c in session.query(Channel).all()}
             videos = {v.video_id: v for v in session.query(Video).all()}
@@ -397,7 +415,7 @@ def test_failed_data_migration_rolls_back_all_ddl_and_preserves_legacy_data(tmp_
     upgrade_database(url)
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.engine.connect() as connection:
             assert connection.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 6
             assert connection.execute(text("SELECT COUNT(*) FROM search_queries")).scalar_one() == 12
@@ -442,7 +460,7 @@ def test_downgrade_to_legacy_and_upgrade_again(tmp_path, clock):
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM channels")).scalar_one() == 1
             assert conn.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 1
@@ -491,7 +509,7 @@ def test_upgrade_0002_to_0003_preserves_existing_rows_and_applies_defaults(tmp_p
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             channel = session.get(Channel, "c1")
             assert channel.title == "Existing channel"
@@ -586,7 +604,7 @@ def test_upgrade_0003_to_0004_preserves_existing_rows_and_adds_analytics_tables(
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             assert session.get(Channel, "c1").title == "Existing channel"
             assert session.get(Video, "v1").format == "long_form"
@@ -618,7 +636,7 @@ def test_upgrade_0003_to_0004_preserves_existing_rows_and_adds_analytics_tables(
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 1
             assert conn.execute(text("SELECT COUNT(*) FROM analytics_runs")).scalar_one() == 0
@@ -666,7 +684,7 @@ def test_upgrade_0004_to_0005_adds_metadata_history_without_fabricating_old_rows
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             assert session.get(Video, "v1").title == "Existing video"
             # Existing videos do not receive a fabricated, backdated metadata version.
@@ -699,7 +717,7 @@ def test_upgrade_0004_to_0005_adds_metadata_history_without_fabricating_old_rows
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             assert session.query(VideoMetadataSnapshot).count() == 0
             assert session.get(VideoMetric, 11).latest_views == 1000
@@ -742,7 +760,7 @@ def test_upgrade_0005_to_0006_adds_trend_tables_and_tags_without_touching_data(t
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             assert session.get(Video, "v1").title == "Existing video"
             metadata = session.get(VideoMetadataSnapshot, 4)
@@ -776,10 +794,294 @@ def test_upgrade_0005_to_0006_adds_trend_tables_and_tags_without_touching_data(t
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0006"
+        assert get_schema_version(db.engine) == "0011"
         with db.session() as session:
             assert session.get(VideoMetadataSnapshot, 4).tags is None
             assert session.query(TrendRun).count() == 0
+    finally:
+        db.dispose()
+
+
+def test_upgrade_0006_to_0007_adds_opportunity_tables_and_preserves_trend_data(
+    tmp_path,
+):
+    path = tmp_path / "v6_opportunity.db"
+    url = sqlite_url(path)
+    upgrade_database(url, "0006")
+    trend_key = "a" * 64
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO channels(channel_id,title,published_at,country,tracked,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                "c1",
+                "Existing channel",
+                "2024-01-01 00:00:00.000000",
+                "US",
+                1,
+                "2026-01-01 10:00:00.000000",
+                "2026-01-01 10:00:00.000000",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO videos(video_id,channel_id,channel_title,title,published_at,duration,"
+            "duration_seconds,video_url,format,format_is_estimate,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "v1",
+                "c1",
+                "Existing channel",
+                "Existing video",
+                "2025-12-31 10:00:00.000000",
+                "PT5M",
+                300,
+                "https://www.youtube.com/watch?v=v1",
+                "long_form",
+                1,
+                "2026-01-01 10:00:00.000000",
+                "2026-01-01 10:00:00.000000",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO trend_runs(id,run_key,calculated_at,as_of,algorithm_version,"
+            "input_fingerprint,trends_count,videos_in_scope,videos_with_historical_metadata,"
+            "videos_grouped,status) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                1,
+                "b" * 64,
+                "2026-01-01 12:00:00.000000",
+                "2026-01-01 12:00:00.000000",
+                "stage4-trends-v1",
+                "c" * 64,
+                1,
+                1,
+                1,
+                1,
+                "completed",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO trends(id,trend_run_id,trend_key,label,status,trend_score,videos_count,"
+            "total_videos,channels_count,total_channels,new_channels_count,"
+            "high_velocity_count,high_acceleration_count,outlier_count,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                1,
+                1,
+                trend_key,
+                "ai / ai tools",
+                "growing",
+                55.0,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0,
+                "2026-01-01 12:00:00.000000",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO trend_score_history(id,trend_id,trend_run_id,trend_key,as_of,"
+            "calculated_at,algorithm_version,trend_score,status,created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                1,
+                1,
+                1,
+                trend_key,
+                "2026-01-01 12:00:00.000000",
+                "2026-01-01 12:00:00.000000",
+                "stage4-trends-v1",
+                55.0,
+                "growing",
+                "2026-01-01 12:00:00.000000",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Upgrade only to 0007: Stage 5 tables appear, 0008 history does not yet exist.
+    upgrade_database(url, "0007")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0007"
+        inspector = inspect(db.engine)
+        tables = set(inspector.get_table_names())
+        assert {
+            "opportunity_runs",
+            "opportunities",
+            "opportunity_score_history",
+        } <= tables
+        assert "channel_metadata_snapshots" not in tables
+        with db.session() as session:
+            trend = session.get(Trend, 1)
+            assert trend is not None
+            assert trend.trend_key == trend_key
+            assert trend.trend_score == 55.0
+            assert session.query(TrendRun).count() == 1
+            assert session.query(TrendScoreHistory).count() == 1
+        with db.engine.connect() as connection:
+            assert connection.execute(text("SELECT COUNT(*) FROM opportunity_runs")).scalar_one() == 0
+            assert connection.execute(text("SELECT COUNT(*) FROM opportunities")).scalar_one() == 0
+            assert connection.execute(text("SELECT COUNT(*) FROM opportunity_score_history")).scalar_one() == 0
+    finally:
+        db.dispose()
+
+    upgrade_database(url, "head")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0011"
+        with db.session() as session:
+            trend = session.get(Trend, 1)
+            assert trend is not None and trend.trend_key == trend_key
+            assert session.query(OpportunityRun).count() == 0
+            assert session.query(Opportunity).count() == 0
+            assert session.query(OpportunityScoreHistory).count() == 0
+        with db.engine.connect() as connection:
+            assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        db.dispose()
+
+    downgrade_database(url, "0006")
+    conn = sqlite3.connect(path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        for table_name in (
+            "opportunity_runs",
+            "opportunities",
+            "opportunity_score_history",
+            "channel_metadata_snapshots",
+        ):
+            assert table_name not in tables
+        assert conn.execute("SELECT COUNT(*) FROM trends").fetchone()[0] == 1
+        assert (
+            conn.execute("SELECT trend_key FROM trends").fetchone()[0] == trend_key
+        )
+        assert conn.execute("SELECT COUNT(*) FROM trend_runs").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM channels").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    upgrade_database(url, "head")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0011"
+        with db.session() as session:
+            assert session.query(Trend).count() == 1
+            assert session.query(OpportunityRun).count() == 0
+            assert session.query(Opportunity).count() == 0
+            assert session.query(OpportunityScoreHistory).count() == 0
+    finally:
+        db.dispose()
+
+
+def test_upgrade_0007_to_0008_adds_channel_metadata_history_without_fabricating_rows(
+    tmp_path,
+):
+    path = tmp_path / "v7_channel_metadata.db"
+    url = sqlite_url(path)
+    upgrade_database(url, "0007")
+
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "INSERT INTO channels(channel_id,title,published_at,country,tracked,created_at,updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (
+                "c1",
+                "Existing channel",
+                "2024-01-01 00:00:00.000000",
+                "US",
+                1,
+                "2026-01-01 10:00:00.000000",
+                "2026-01-01 10:00:00.000000",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO opportunity_runs(id,run_key,calculated_at,as_of,algorithm_version,"
+            "input_fingerprint,status) VALUES (?,?,?,?,?,?,?)",
+            (
+                1,
+                "a" * 64,
+                "2026-01-01 12:00:00.000000",
+                "2026-01-01 12:00:00.000000",
+                "stage5-opportunities-v1",
+                "b" * 64,
+                "completed",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    upgrade_database(url, "0008")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0008"
+        inspector = inspect(db.engine)
+        assert "channel_metadata_snapshots" in inspector.get_table_names()
+        run_columns = {
+            column["name"] for column in inspector.get_columns("opportunity_runs")
+        }
+        assert "channel_metadata_snapshot_ids" in run_columns
+        with db.session() as session:
+            channel = session.get(Channel, "c1")
+            assert channel is not None and channel.published_at is not None
+            # No fabricated history for channels that existed before 0008.
+            assert session.query(ChannelMetadataSnapshot).count() == 0
+            existing_run = session.get(OpportunityRun, 1)
+            assert existing_run is not None
+            assert existing_run.channel_metadata_snapshot_ids is None
+        with db.engine.connect() as connection:
+            assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+    finally:
+        db.dispose()
+
+    downgrade_database(url, "0007")
+    conn = sqlite3.connect(path)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert "channel_metadata_snapshots" not in tables
+        run_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(opportunity_runs)")
+        }
+        assert "channel_metadata_snapshot_ids" not in run_columns
+        assert (
+            conn.execute("SELECT title FROM channels WHERE channel_id='c1'").fetchone()[0]
+            == "Existing channel"
+        )
+        assert conn.execute("SELECT COUNT(*) FROM opportunity_runs").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    upgrade_database(url, "head")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0011"
+        inspector = inspect(db.engine)
+        assert "channel_metadata_snapshots" in inspector.get_table_names()
+        assert "ai_runs" in inspector.get_table_names()
+        with db.session() as session:
+            # Re-upgrade still creates no fake historical channel metadata rows.
+            assert session.query(ChannelMetadataSnapshot).count() == 0
+            assert session.get(Channel, "c1") is not None
+            assert session.get(OpportunityRun, 1) is not None
     finally:
         db.dispose()
 

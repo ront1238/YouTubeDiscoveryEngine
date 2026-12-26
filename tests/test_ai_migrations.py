@@ -1,0 +1,237 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from sqlalchemy import inspect, text
+
+from discovery.ai.backup import create_stage6_backup, verify_stage6_backup
+from discovery.database import Database, Repository, VideoData, VideoStats
+from discovery.database.migrations import (
+    downgrade_database,
+    get_schema_version,
+    upgrade_database,
+)
+from tests.conftest import MutableClock, sqlite_url
+
+UTC = timezone.utc
+AS_OF = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+AI_TABLES = (
+    "ai_runs",
+    "ai_analyses",
+    "ai_concepts",
+    "ai_analysis_concepts",
+    "ai_llm_calls",
+)
+MONITOR_TABLES = (
+    "monitor_state",
+    "monitor_cycles",
+    "monitor_alerts",
+    "monitor_alert_state",
+    "telegram_updates",
+)
+
+
+def _stage15_schema(db: Database) -> dict[str, object]:
+    inspector = inspect(db.engine)
+    tables = sorted(
+        name
+        for name in inspector.get_table_names()
+        if name != "alembic_version"
+        and name not in AI_TABLES
+        and name not in MONITOR_TABLES
+        and not name.startswith("sqlite_")
+    )
+    schema: dict[str, object] = {}
+    for table in tables:
+        columns = [
+            (
+                column["name"],
+                str(column["type"]),
+                bool(column["nullable"]),
+                str(column.get("default")),
+            )
+            for column in inspector.get_columns(table)
+        ]
+        indexes = sorted(
+            (
+                index["name"],
+                tuple(index["column_names"]),
+                bool(index.get("unique")),
+            )
+            for index in inspector.get_indexes(table)
+        )
+        uniques = sorted(
+            (constraint["name"], tuple(constraint["column_names"]))
+            for constraint in inspector.get_unique_constraints(table)
+        )
+        schema[table] = (columns, indexes, uniques)
+    return schema
+
+
+def _stage15_counts(db: Database) -> dict[str, int]:
+    tables = sorted(_stage15_schema(db))
+    with db.engine.connect() as connection:
+        return {
+            table: int(
+                connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
+            )
+            for table in tables
+        }
+
+
+def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
+    path = tmp_path / "stage6_migration.db"
+    url = sqlite_url(path)
+    upgrade_database(url, "0008")
+    clock = MutableClock(AS_OF)
+    backup_path = tmp_path / "backups" / "stage6_backup.sqlite"
+
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0008"
+        schema_before = _stage15_schema(db)
+        assert all(table not in schema_before for table in AI_TABLES)
+
+        repository = Repository(db, clock=clock)
+        run_id = repository.start_run("seed_stage1_5")
+        repository.upsert_video(
+            VideoData(
+                "legacy_video",
+                channel_id="legacy_channel",
+                channel_title="Legacy Channel",
+                title="Legacy video",
+                published_at=AS_OF - timedelta(days=1),
+                stats=VideoStats(1000, 10, 2),
+            ),
+            run_id=run_id,
+        )
+        repository.finish_run(run_id)
+        counts_before = _stage15_counts(db)
+        assert counts_before["videos"] == 1
+        assert counts_before["channels"] == 1
+        assert counts_before["video_snapshots"] == 1
+        assert counts_before["search_queries"] == 12
+        with db.session() as session:
+            video_title = session.execute(
+                text("SELECT title FROM videos WHERE video_id='legacy_video'")
+            ).scalar_one()
+            assert video_title == "Legacy video"
+    finally:
+        db.dispose()
+
+    # Upgrade 0008 -> 0009: only Stage 6 tables are added.
+    upgrade_database(url, "head")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0011"
+        assert _stage15_schema(db) == schema_before
+        assert _stage15_counts(db) == counts_before
+        inspector = inspect(db.engine)
+        tables = set(inspector.get_table_names())
+        assert set(AI_TABLES) <= tables
+        with db.engine.connect() as connection:
+            for table in AI_TABLES:
+                assert connection.execute(
+                    text(f"SELECT COUNT(*) FROM {table}")
+                ).scalar_one() == 0
+        with db.session() as session:
+            assert session.execute(
+                text("SELECT title FROM videos WHERE video_id='legacy_video'")
+            ).scalar_one() == "Legacy video"
+
+        # Seed Stage 6 data and create a verified backup before downgrade.
+        repository = Repository(db, clock=clock)
+        ai_run_id = repository.create_ai_run(
+            run_key="migration-run-key",
+            calculated_at=AS_OF,
+            as_of=AS_OF,
+            analysis_type="trend_explanation",
+            target_type="trend",
+            target_id="1",
+            target_key="trend-key",
+            algorithm_version="stage6-analyst-v1",
+            schema_version="stage6-analyst-v1",
+            evidence_fingerprint="f" * 64,
+            estimated_cost=Decimal("1.234567"),
+            cost_currency="USD",
+        )
+        analysis_id = repository.create_ai_analysis(
+            ai_run_id=ai_run_id, summary="Stage 6 analysis", result={"claims": []}
+        )
+        concept_id = repository.create_ai_concept(
+            concept_key="stage6-concept",
+            concept_language="ru",
+            name="Концепция Stage 6",
+            format_description="format",
+            core_mechanic="mechanic",
+            priority_analysis_id=analysis_id,
+        )
+        assert repository.link_analysis_concept(
+            analysis_id=analysis_id, concept_id=concept_id
+        ) is True
+        call_id = repository.create_ai_llm_call(
+            ai_run_id=ai_run_id,
+            ai_analysis_id=analysis_id,
+            budget_day="2026-01-01",
+            provider="openai_compatible",
+            model="test-model",
+            request_hash="q" * 64,
+            reserved_at=AS_OF,
+            expires_at=AS_OF + timedelta(minutes=2),
+            reserved_input_tokens=10,
+            reserved_output_tokens=20,
+            reserved_cost=Decimal("0.010000"),
+        )
+        assert call_id > 0
+        backup = create_stage6_backup(db, backup_path, clock=clock)
+        assert backup["integrity_check"] == "ok"
+        assert backup["schema_version"] == "0011"
+        assert backup["table_counts"] == {
+            "ai_runs": 1,
+            "ai_analyses": 1,
+            "ai_concepts": 1,
+            "ai_analysis_concepts": 1,
+            "ai_llm_calls": 1,
+        }
+        verified = verify_stage6_backup(backup_path)
+        assert verified["table_counts"] == backup["table_counts"]
+        assert verified["schema_version"] == "0011"
+    finally:
+        db.dispose()
+
+    # Downgrade 0009 -> 0008 removes only Stage 6 tables/data.
+    downgrade_database(url, "0008")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0008"
+        assert _stage15_schema(db) == schema_before
+        assert _stage15_counts(db) == counts_before
+        tables = set(inspect(db.engine).get_table_names())
+        assert not any(table in tables for table in AI_TABLES)
+        with db.session() as session:
+            assert session.execute(
+                text("SELECT title FROM videos WHERE video_id='legacy_video'")
+            ).scalar_one() == "Legacy video"
+    finally:
+        db.dispose()
+
+    # The pre-downgrade backup still contains Stage 6 rows.
+    assert verify_stage6_backup(backup_path)["table_counts"]["ai_runs"] == 1
+
+    # Repeated upgrade after downgrade recreates empty Stage 6 tables and keeps Stage 1-5.
+    upgrade_database(url, "head")
+    db = Database(url)
+    try:
+        assert get_schema_version(db.engine) == "0011"
+        assert _stage15_schema(db) == schema_before
+        assert _stage15_counts(db) == counts_before
+        tables = set(inspect(db.engine).get_table_names())
+        assert set(AI_TABLES) <= tables
+        with db.engine.connect() as connection:
+            for table in AI_TABLES:
+                assert connection.execute(
+                    text(f"SELECT COUNT(*) FROM {table}")
+                ).scalar_one() == 0
+    finally:
+        db.dispose()

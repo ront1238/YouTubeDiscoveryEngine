@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+import sqlite3
+import time
 
 from sqlalchemy import URL, create_engine, event, make_url
 from sqlalchemy.engine import Engine
@@ -13,10 +15,23 @@ from sqlalchemy.pool import StaticPool
 def _configure_sqlite_connection(dbapi_connection: object, is_file_database: bool) -> None:
     cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
     try:
-        cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.execute("PRAGMA foreign_keys=ON")
         if is_file_database:
-            cursor.execute("PRAGMA journal_mode=WAL")
+            # journal_mode=WAL persists in the database header. Checking the
+            # current mode before switching avoids 'database is locked' races
+            # when several connections/processes open the same file at once.
+            row = cursor.execute("PRAGMA journal_mode").fetchone()
+            current_mode = str(row[0]).lower() if row and row[0] is not None else ""
+            if current_mode != "wal":
+                for attempt in range(20):
+                    try:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError:
+                        if attempt == 19:
+                            raise
+                        time.sleep(0.05)
     finally:
         cursor.close()
 

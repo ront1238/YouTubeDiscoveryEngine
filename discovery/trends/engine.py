@@ -231,13 +231,16 @@ class TrendEngine:
         }
         metadata_by_id: dict[int, VideoMetadataSnapshot] = {}
         if metadata_ids:
+            ordered_metadata_ids = sorted(metadata_ids)
             with self.db.session() as session:
-                for metadata in session.scalars(
-                    select(VideoMetadataSnapshot).where(
-                        VideoMetadataSnapshot.id.in_(sorted(metadata_ids))
-                    )
-                ).all():
-                    metadata_by_id[int(metadata.id)] = metadata
+                for start in range(0, len(ordered_metadata_ids), 500):
+                    batch = ordered_metadata_ids[start:start + 500]
+                    for metadata in session.scalars(
+                        select(VideoMetadataSnapshot).where(
+                            VideoMetadataSnapshot.id.in_(batch)
+                        )
+                    ).all():
+                        metadata_by_id[int(metadata.id)] = metadata
 
         excluded_missing_metadata = 0
         excluded_missing_channel = 0

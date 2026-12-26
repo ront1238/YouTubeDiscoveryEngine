@@ -1,8 +1,28 @@
+# Python caches and virtual environments
 __pycache__/
 *.py[cod]
 .venv/
-.env
 .pytest_cache/
+
+# Secrets (example files are safe to commit)
+.env
+.env.*
+!.env.example
+
+# Local data: SQLite databases, backups, downloaded media and generated reports
 data/
+backups/
+media/
+reports/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+*.backup
+*.dump
+
+# Logs
 logs/*
 !logs/.gitkeep

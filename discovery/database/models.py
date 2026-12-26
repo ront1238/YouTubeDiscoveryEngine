@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Float,
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -43,6 +46,11 @@ class Channel(Base):
 
     videos: Mapped[list[Video]] = relationship(back_populates="channel")
     snapshots: Mapped[list[ChannelSnapshot]] = relationship(
+        back_populates="channel",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    metadata_snapshots: Mapped[list[ChannelMetadataSnapshot]] = relationship(
         back_populates="channel",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -214,6 +222,37 @@ class VideoSnapshot(Base):
 
     video: Mapped[Video] = relationship(back_populates="snapshots")
     run: Mapped[CollectionRun | None] = relationship(back_populates="video_snapshots")
+
+
+class ChannelMetadataSnapshot(Base):
+    """Historical version of channel metadata used by point-in-time opportunity analysis."""
+
+    __tablename__ = "channel_metadata_snapshots"
+    __table_args__ = (
+        Index(
+            "ix_channel_metadata_snapshots_channel_captured",
+            "channel_id",
+            "captured_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("channels.channel_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("collection_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    country: Mapped[str | None] = mapped_column(String(2), nullable=True)
+
+    channel: Mapped[Channel] = relationship(back_populates="metadata_snapshots")
 
 
 class ChannelSnapshot(Base):
@@ -813,3 +852,795 @@ class TrendScoreHistory(Base):
 
     trend: Mapped[Trend] = relationship(back_populates="score_history")
     trend_run: Mapped[TrendRun] = relationship()
+
+
+class OpportunityRun(Base):
+    """One reproducible Opportunity Engine calculation batch."""
+
+    __tablename__ = "opportunity_runs"
+    __table_args__ = (
+        UniqueConstraint("run_key", name="uq_opportunity_runs_run_key"),
+        Index("ix_opportunity_runs_as_of", "as_of"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    calculated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    trend_run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "trend_runs.id",
+            ondelete="SET NULL",
+            name="fk_opportunity_runs_trend_run_id",
+        ),
+        nullable=True,
+    )
+    analytics_run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "analytics_runs.id",
+            ondelete="SET NULL",
+            name="fk_opportunity_runs_analytics_run_id",
+        ),
+        nullable=True,
+    )
+    parameters: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    input_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    trend_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
+    snapshot_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
+    metadata_snapshot_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
+    channel_snapshot_ids: Mapped[list[int] | None] = mapped_column(JSON, nullable=True)
+    channel_metadata_snapshot_ids: Mapped[list[int] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    trends_evaluated: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    opportunities_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="completed", server_default="completed"
+    )
+    limitations: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    opportunities: Mapped[list[Opportunity]] = relationship(
+        back_populates="opportunity_run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class Opportunity(Base):
+    """One scored opportunity for a detected trend inside an opportunity run."""
+
+    __tablename__ = "opportunities"
+    __table_args__ = (
+        UniqueConstraint(
+            "opportunity_run_id", "trend_id", name="uq_opportunities_run_trend"
+        ),
+        Index("ix_opportunities_trend_key", "trend_key"),
+        Index("ix_opportunities_category", "category"),
+        Index("ix_opportunities_score", "opportunity_score"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    opportunity_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "opportunity_runs.id",
+            ondelete="CASCADE",
+            name="fk_opportunities_opportunity_run_id",
+        ),
+        nullable=False,
+    )
+    trend_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("trends.id", ondelete="CASCADE", name="fk_opportunities_trend_id"),
+        nullable=False,
+    )
+    trend_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    label: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(String(16), nullable=False)
+    opportunity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    potential_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_confidence: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default=text("0")
+    )
+    trend_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    components: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    weights: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    explanation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    raw_metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    limitations: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+    opportunity_run: Mapped[OpportunityRun] = relationship(back_populates="opportunities")
+    trend: Mapped[Trend] = relationship()
+    score_history: Mapped[OpportunityScoreHistory | None] = relationship(
+        back_populates="opportunity",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+    )
+
+
+class OpportunityScoreHistory(Base):
+    """Immutable Opportunity Score observation for one opportunity."""
+
+    __tablename__ = "opportunity_score_history"
+    __table_args__ = (
+        UniqueConstraint("opportunity_id", name="uq_opportunity_score_history_opportunity_id"),
+        Index(
+            "ix_opportunity_score_history_trend_key_as_of",
+            "trend_key",
+            "as_of",
+        ),
+        Index("ix_opportunity_score_history_run_id", "opportunity_run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    opportunity_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "opportunities.id",
+            ondelete="CASCADE",
+            name="fk_opportunity_score_history_opportunity_id",
+        ),
+        nullable=False,
+    )
+    opportunity_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "opportunity_runs.id",
+            ondelete="CASCADE",
+            name="fk_opportunity_score_history_opportunity_run_id",
+        ),
+        nullable=False,
+    )
+    trend_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "trends.id",
+            ondelete="CASCADE",
+            name="fk_opportunity_score_history_trend_id",
+        ),
+        nullable=False,
+    )
+    trend_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    trend_run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "trend_runs.id",
+            ondelete="SET NULL",
+            name="fk_opportunity_score_history_trend_run_id",
+        ),
+        nullable=True,
+    )
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    calculated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    opportunity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    potential_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    category: Mapped[str] = mapped_column(String(16), nullable=False)
+    components: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    weights: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    explanation: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    limitations: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+    opportunity: Mapped[Opportunity] = relationship(back_populates="score_history")
+    opportunity_run: Mapped[OpportunityRun] = relationship()
+    trend: Mapped[Trend] = relationship()
+    trend_run: Mapped[TrendRun | None] = relationship()
+
+
+class AIRun(Base):
+    """One Stage 6 AI Analyst execution for exactly one target."""
+
+    __tablename__ = "ai_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "run_key", "attempt", name="uq_ai_runs_run_key_attempt"
+        ),
+        Index("ix_ai_runs_run_key", "run_key"),
+        Index("ix_ai_runs_as_of", "as_of"),
+        Index("ix_ai_runs_status", "status"),
+        Index("ix_ai_runs_batch_id", "batch_id"),
+        CheckConstraint(
+            "estimated_cost IS NULL OR (estimated_cost >= 0 AND estimated_cost < 1000000000000)",
+            name="ck_ai_runs_estimated_cost_range",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    batch_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    calculated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    analysis_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    target_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    schema_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="deterministic", server_default="deterministic"
+    )
+    provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    analysis_language: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="ru", server_default="ru"
+    )
+    concept_language: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="running", server_default="running"
+    )
+    parameters: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    evidence_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_scope: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    analyses_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    ai_calls_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    input_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    output_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    estimated_cost: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), nullable=True
+    )
+    cost_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    cost_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    limitations: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+    analyses: Mapped[list[AIAnalysis]] = relationship(
+        back_populates="ai_run",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class AIAnalysis(Base):
+    """Stored result of one ai_run."""
+
+    __tablename__ = "ai_analyses"
+    __table_args__ = (
+        UniqueConstraint("ai_run_id", name="uq_ai_analyses_ai_run_id"),
+        Index("ix_ai_analyses_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ai_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "ai_runs.id",
+            ondelete="CASCADE",
+            name="fk_ai_analyses_ai_run_id",
+        ),
+        nullable=False,
+    )
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    provenance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    limitations: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+    ai_run: Mapped[AIRun] = relationship(back_populates="analyses")
+    concept_links: Mapped[list[AIAnalysisConcept]] = relationship(
+        back_populates="analysis",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class AIConcept(Base):
+    """Canonical language-dependent generated concept."""
+
+    __tablename__ = "ai_concepts"
+    __table_args__ = (
+        UniqueConstraint("concept_key", name="uq_ai_concepts_concept_key"),
+        Index("ix_ai_concepts_priority_score", "priority_score"),
+        Index("ix_ai_concepts_priority_category", "priority_category"),
+        Index("ix_ai_concepts_manual_review_status", "manual_review_status"),
+        Index("ix_ai_concepts_concept_key_version", "concept_key_version"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    concept_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    concept_key_version: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="concept-key-v1", server_default="concept-key-v1"
+    )
+    concept_language: Mapped[str] = mapped_column(String(16), nullable=False)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    target_audience: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    format_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    core_mechanic: Mapped[str | None] = mapped_column(Text, nullable=True)
+    estimated_duration: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    production_method: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    differentiation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    differentiation_axes: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    elements_from_observed_patterns: Mapped[list | None] = mapped_column(
+        JSON, nullable=True
+    )
+    hypothesis_elements: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    supporting_evidence: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    risks: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    content_dependencies: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    priority_analysis_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "ai_analyses.id",
+            ondelete="SET NULL",
+            name="fk_ai_concepts_priority_analysis_id",
+        ),
+        nullable=True,
+    )
+    priority_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    priority_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    priority_qualitative_confidence: Mapped[str | None] = mapped_column(
+        String(16), nullable=True
+    )
+    priority_components: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    priority_weights: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    priority_category: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    priority_history: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    similarity_warning: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    similarity_warning_history: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    manual_review_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="unreviewed", server_default="unreviewed"
+    )
+    manual_review_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    differentiation_review: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    priority_analysis: Mapped[AIAnalysis | None] = relationship(
+        foreign_keys=[priority_analysis_id]
+    )
+    analysis_links: Mapped[list[AIAnalysisConcept]] = relationship(
+        back_populates="concept",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class AIAnalysisConcept(Base):
+    """Many-to-many link between an analysis and a canonical concept."""
+
+    __tablename__ = "ai_analysis_concepts"
+    __table_args__ = (
+        Index("ix_ai_analysis_concepts_analysis_id", "analysis_id"),
+    )
+
+    concept_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "ai_concepts.id",
+            ondelete="CASCADE",
+            name="fk_ai_analysis_concepts_concept_id",
+        ),
+        primary_key=True,
+    )
+    analysis_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "ai_analyses.id",
+            ondelete="CASCADE",
+            name="fk_ai_analysis_concepts_analysis_id",
+        ),
+        primary_key=True,
+    )
+    linked_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+    role: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="generated", server_default="generated"
+    )
+    analysis_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+    concept: Mapped[AIConcept] = relationship(back_populates="analysis_links")
+    analysis: Mapped[AIAnalysis] = relationship(back_populates="concept_links")
+
+
+class AILLMCall(Base):
+    """AI provider call audit row and daily budget ledger reservation."""
+
+    __tablename__ = "ai_llm_calls"
+    __table_args__ = (
+        Index("ix_ai_llm_calls_budget_day_status", "budget_day", "status"),
+        Index("ix_ai_llm_calls_expires_at", "expires_at"),
+        Index("ix_ai_llm_calls_request_hash", "request_hash"),
+        Index("ix_ai_llm_calls_ai_run_id", "ai_run_id"),
+        CheckConstraint(
+            "status IN ('reserved','expired_consumed','completed','failed','rate_limited','invalid_response')",
+            name="ck_ai_llm_calls_status",
+        ),
+        CheckConstraint(
+            "reserved_requests >= 1 AND reserved_input_tokens >= 0 AND reserved_output_tokens >= 0 "
+            "AND overrun_input_tokens >= 0 AND overrun_output_tokens >= 0 "
+            "AND duplicate_late_response_count >= 0 "
+            "AND (actual_requests IS NULL OR actual_requests >= 0) "
+            "AND (actual_input_tokens IS NULL OR actual_input_tokens >= 0) "
+            "AND (actual_output_tokens IS NULL OR actual_output_tokens >= 0) "
+            "AND (duration_ms IS NULL OR duration_ms >= 0) "
+            "AND (http_status IS NULL OR http_status >= 0)",
+            name="ck_ai_llm_calls_non_negative",
+        ),
+        CheckConstraint(
+            "(reserved_cost IS NULL OR (reserved_cost >= 0 AND reserved_cost < 1000000000000)) "
+            "AND (actual_cost IS NULL OR (actual_cost >= 0 AND actual_cost < 1000000000000)) "
+            "AND (overrun_cost IS NULL OR (overrun_cost >= 0 AND overrun_cost < 1000000000000))",
+            name="ck_ai_llm_calls_money_range",
+        ),
+        CheckConstraint(
+            "(actual_requests IS NULL OR actual_requests >= reserved_requests) "
+            "AND (actual_input_tokens IS NULL OR actual_input_tokens >= reserved_input_tokens) "
+            "AND (actual_output_tokens IS NULL OR actual_output_tokens >= reserved_output_tokens) "
+            "AND (actual_cost IS NULL OR reserved_cost IS NULL OR actual_cost >= reserved_cost)",
+            name="ck_ai_llm_calls_actual_ge_reserved",
+        ),
+        CheckConstraint(
+            "(reservation_overrun = 1 AND actual_input_tokens IS NOT NULL AND actual_output_tokens IS NOT NULL "
+            "AND overrun_input_tokens = actual_input_tokens - reserved_input_tokens "
+            "AND overrun_output_tokens = actual_output_tokens - reserved_output_tokens "
+            "AND ((reserved_cost IS NULL AND actual_cost IS NULL AND (overrun_cost IS NULL OR overrun_cost = 0)) "
+            "OR (reserved_cost IS NOT NULL AND actual_cost IS NOT NULL AND overrun_cost = actual_cost - reserved_cost))) "
+            "OR (reservation_overrun = 0 AND overrun_input_tokens = 0 AND overrun_output_tokens = 0 "
+            "AND (overrun_cost IS NULL OR overrun_cost = 0))",
+            name="ck_ai_llm_calls_overrun_consistency",
+        ),
+        CheckConstraint(
+            "(status = 'reserved' AND outcome_unknown = 0 AND outcome_was_unknown = 0 "
+            "AND reconciliation_pending = 0 AND late_response_received = 0 AND reconciled_at IS NULL "
+            "AND finished_at IS NULL AND actual_requests IS NULL AND actual_input_tokens IS NULL "
+            "AND actual_output_tokens IS NULL AND actual_cost IS NULL AND reservation_overrun = 0) "
+            "OR (status = 'expired_consumed' AND outcome_unknown = 1 AND reconciliation_pending = 1 "
+            "AND late_response_received = 0 AND reconciled_at IS NULL "
+            "AND actual_requests = reserved_requests AND actual_input_tokens = reserved_input_tokens "
+            "AND actual_output_tokens = reserved_output_tokens "
+            "AND ((actual_cost IS NULL AND reserved_cost IS NULL) OR actual_cost = reserved_cost) "
+            "AND reservation_overrun = 0) "
+            "OR (status IN ('completed','failed','rate_limited','invalid_response') "
+            "AND reconciliation_pending = 0 AND outcome_unknown = 0 "
+            "AND actual_requests IS NOT NULL AND actual_input_tokens IS NOT NULL "
+            "AND actual_output_tokens IS NOT NULL "
+            "AND (late_response_received = 0 OR (outcome_was_unknown = 1 AND reconciled_at IS NOT NULL)) "
+            "AND (reconciled_at IS NULL OR (late_response_received = 1 AND outcome_was_unknown = 1)))",
+            name="ck_ai_llm_calls_state_consistency",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ai_run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "ai_runs.id",
+            ondelete="SET NULL",
+            name="fk_ai_llm_calls_ai_run_id",
+        ),
+        nullable=True,
+    )
+    ai_analysis_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "ai_analyses.id",
+            ondelete="SET NULL",
+            name="fk_ai_llm_calls_ai_analysis_id",
+        ),
+        nullable=True,
+    )
+    budget_day: Mapped[str] = mapped_column(String(10), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    task: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    response_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="reserved", server_default="reserved"
+    )
+    reserved_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    reserved_requests: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    reserved_input_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    reserved_output_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    reserved_cost: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), nullable=True
+    )
+    actual_requests: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    actual_cost: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), nullable=True
+    )
+    usage_estimated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    input_bound_mode: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="byte_upper_bound",
+        server_default="byte_upper_bound",
+    )
+    strict_token_bound: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    outcome_unknown: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    outcome_was_unknown: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    reconciliation_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    late_response_received: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    reconciled_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    unknown_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    terminal_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reservation_overrun: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    overrun_input_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    overrun_output_tokens: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    overrun_cost: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), nullable=True
+    )
+    budget_limit_exceeded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    duplicate_late_response_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    reported_usage: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    finish_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_sanitized: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metadata_json: Mapped[dict | None] = mapped_column(
+        "metadata", JSON, nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+class MonitorState(Base):
+    """Persistent singleton state of the local continuous monitoring runtime."""
+
+    __tablename__ = "monitor_state"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    monitoring_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    last_command: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_command_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    last_cycle_started_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    last_cycle_finished_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    last_cycle_status: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    last_successful_collection_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    next_cycle_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_telegram_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_telegram_error_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    quota_blocked_until: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    quota_blocked_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_quota_notice_day: Mapped[str | None] = mapped_column(
+        String(10), nullable=True
+    )
+    last_quota_notice_kind: Mapped[str | None] = mapped_column(
+        String(32), nullable=True
+    )
+    last_alert_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    cycles_total: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    cycles_failed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    consecutive_failures: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    alerts_sent_total: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    alerts_failed_total: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    settings_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+
+class MonitorCycle(Base):
+    """One monitoring cycle log (collection, offline calculations, alerts)."""
+
+    __tablename__ = "monitor_cycles"
+    __table_args__ = (
+        Index("ix_monitor_cycles_started_at", "started_at"),
+        Index("ix_monitor_cycles_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="running", server_default="running"
+    )
+    trigger: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="scheduled", server_default="scheduled"
+    )
+    as_of: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    videos_found: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    videos_new: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    videos_updated: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    channels_processed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    alerts_created: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    alerts_sent: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    alerts_failed: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    quota_exhausted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    youtube_errors: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    telegram_errors: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+
+class MonitorAlert(Base):
+    """Persistent alert delivery history/queue (one row per alert event and chat)."""
+
+    __tablename__ = "monitor_alerts"
+    __table_args__ = (
+        Index("ix_monitor_alerts_alert_key", "alert_key"),
+        Index("ix_monitor_alerts_status", "status"),
+        Index("ix_monitor_alerts_next_attempt_at", "next_attempt_at"),
+        Index("ix_monitor_alerts_created_at", "created_at"),
+        UniqueConstraint(
+            "event_key", "chat_id", name="uq_monitor_alerts_event_chat"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    alert_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    alert_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    title: Mapped[str | None] = mapped_column(Text, nullable=True)
+    message_text: Mapped[str] = mapped_column(Text, nullable=False)
+    metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    cycle_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "monitor_cycles.id",
+            ondelete="SET NULL",
+            name="fk_monitor_alerts_cycle_id",
+        ),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    telegram_message_id: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class MonitorAlertState(Base):
+    """Deduplication state: last successfully sent event for each alert key."""
+
+    __tablename__ = "monitor_alert_state"
+    __table_args__ = (
+        Index("ix_monitor_alert_state_last_sent_at", "last_sent_at"),
+    )
+
+    alert_key: Mapped[str] = mapped_column(String(160), primary_key=True)
+    alert_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    last_sent_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    last_metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    total_sent: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+
+class TelegramProcessedUpdate(Base):
+    """Processed Telegram update IDs, persisted to avoid duplicate command handling."""
+
+    __tablename__ = "telegram_updates"
+    __table_args__ = (
+        Index("ix_telegram_updates_processed_at", "processed_at"),
+    )
+
+    update_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    command: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    processed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
