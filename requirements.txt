@@ -1,0 +1,5 @@
+requests>=2.32.0,<3.0
+SQLAlchemy>=2.0,<3.0
+alembic>=1.13,<2.0
+pydantic-settings>=2.4,<3.0
+tzdata>=2024.1
