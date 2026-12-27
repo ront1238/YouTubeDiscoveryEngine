@@ -118,6 +118,9 @@ class VideoData:
     embeddable: bool | None = None
     tags: tuple[str, ...] | None = None
     topic_categories: tuple[str, ...] | None = None
+    # Stage 8.1: raw YouTube snippet.thumbnails metadata (variant -> {url,width,height}).
+    # This is metadata only; image bytes are fetched separately by ThumbnailStore.
+    thumbnail_urls: dict[str, dict[str, object]] | None = None
     format: str = "unknown"
     format_is_estimate: bool = True
 

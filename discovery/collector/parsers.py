@@ -64,6 +64,34 @@ def _optional_string_tuple(value: Any) -> tuple[str, ...] | None:
     return tuple(item for item in value if isinstance(item, str))
 
 
+def _optional_thumbnails(value: Any) -> dict[str, dict[str, object]] | None:
+    """Parse snippet.thumbnails metadata without downloading image content."""
+
+    if not isinstance(value, Mapping):
+        return None
+    parsed: dict[str, dict[str, object]] = {}
+    for raw_variant, raw_entry in value.items():
+        if not isinstance(raw_variant, str) or not isinstance(raw_entry, Mapping):
+            continue
+        variant = raw_variant.strip().lower()
+        if not variant or len(variant) > 32 or not variant.replace("_", "").isalnum():
+            continue
+        raw_url = raw_entry.get("url")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            continue
+        url = raw_url.strip()
+        if len(url) > 4096:
+            continue
+        width = raw_entry.get("width")
+        height = raw_entry.get("height")
+        parsed[variant] = {
+            "url": url,
+            "width": width if isinstance(width, int) and not isinstance(width, bool) and width > 0 else None,
+            "height": height if isinstance(height, int) and not isinstance(height, bool) and height > 0 else None,
+        }
+    return parsed or None
+
+
 def parse_channel(item: Mapping[str, Any] | None) -> ChannelData | None:
     if not isinstance(item, Mapping):
         return None
@@ -164,6 +192,7 @@ def parse_video(
         embeddable=_optional_real_bool(content_details.get("embeddable")),
         tags=_optional_string_tuple(snippet.get("tags")),
         topic_categories=_optional_string_tuple(topic_details.get("topicCategories")),
+        thumbnail_urls=_optional_thumbnails(snippet.get("thumbnails")),
         format=video_format,
         format_is_estimate=format_is_estimate,
     )

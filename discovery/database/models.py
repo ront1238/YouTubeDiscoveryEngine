@@ -397,6 +397,10 @@ class VideoMetadataSnapshot(Base):
     duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     title: Mapped[str | None] = mapped_column(Text, nullable=True)
     tags: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # Stage 8.1: nullable historical fields. Rows created before 0012 keep NULL
+    # ("unknown"), never fabricated empty values.
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    topic_categories: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
     # Intentionally not a FK: the historical channel attribution must survive
     # later channel deletion/merge.
     channel_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -1644,3 +1648,298 @@ class TelegramProcessedUpdate(Base):
     chat_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     command: Mapped[str | None] = mapped_column(String(32), nullable=True)
     processed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class ThumbnailAsset(Base):
+    """Content-addressed thumbnail image stored on the local filesystem.
+
+    The SQLite row stores metadata only; binary image data lives under the
+    configured thumbnail directory and is addressed by its SHA-256 digest.
+    """
+
+    __tablename__ = "thumbnail_assets"
+    __table_args__ = (
+        CheckConstraint(
+            "byte_size > 0 AND width > 0 AND height > 0",
+            name="ck_thumbnail_assets_positive_dimensions",
+        ),
+        CheckConstraint(
+            "mime_type IN ('image/jpeg','image/png','image/webp')",
+            name="ck_thumbnail_assets_mime_type",
+        ),
+    )
+
+    sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    relative_path: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    image_format: Mapped[str] = mapped_column(String(16), nullable=False)
+    width: Mapped[int] = mapped_column(Integer, nullable=False)
+    height: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+
+class VideoThumbnailObservation(Base):
+    """Immutable history of thumbnail metadata and content observations.
+
+    ``url_observed`` rows come from Collector metadata (URL/width/height only).
+    Fetch rows record the actual content hash (``available``/``not_modified``)
+    or the classified failure. The image bytes are never stored in SQLite.
+    """
+
+    __tablename__ = "video_thumbnail_observations"
+    __table_args__ = (
+        Index(
+            "ix_video_thumbnail_observations_video_observed",
+            "video_id",
+            "observed_at",
+        ),
+        Index(
+            "ix_video_thumbnail_observations_video_variant_observed",
+            "video_id",
+            "variant",
+            "observed_at",
+        ),
+        Index("ix_video_thumbnail_observations_asset_sha256", "asset_sha256"),
+        CheckConstraint(
+            "status IN ("
+            "'url_observed','available','not_modified','missing','blocked_url',"
+            "'too_large','unsupported_mime','invalid_image','network_error','http_error'"
+            ")",
+            name="ck_video_thumbnail_observations_status",
+        ),
+        CheckConstraint(
+            "(status = 'url_observed' AND fetched_at IS NULL AND asset_sha256 IS NULL) "
+            "OR (status IN ('available','not_modified') AND fetched_at IS NOT NULL "
+            "AND asset_sha256 IS NOT NULL) "
+            "OR (status IN ('missing','blocked_url','too_large','unsupported_mime',"
+            "'invalid_image','network_error','http_error') AND fetched_at IS NOT NULL "
+            "AND asset_sha256 IS NULL)",
+            name="ck_video_thumbnail_observations_state",
+        ),
+        CheckConstraint(
+            "http_status IS NULL OR (http_status >= 100 AND http_status <= 599)",
+            name="ck_video_thumbnail_observations_http_status",
+        ),
+        CheckConstraint(
+            "byte_size IS NULL OR byte_size > 0",
+            name="ck_video_thumbnail_observations_byte_size",
+        ),
+        CheckConstraint(
+            "width IS NULL OR width > 0",
+            name="ck_video_thumbnail_observations_width",
+        ),
+        CheckConstraint(
+            "height IS NULL OR height > 0",
+            name="ck_video_thumbnail_observations_height",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("videos.video_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("collection_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    variant: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    # Final URL after validated redirects (None when no fetch happened).
+    final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    fetched_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    asset_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("thumbnail_assets.sha256", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    byte_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mime_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    etag: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class VideoFeatureRecord(Base):
+    """Immutable versioned feature extraction result for one video.
+
+    Feature rows are append-only: a new algorithm/feature version or a changed
+    source produces a new row; a retry with the same versions and source is
+    idempotent. OCR/embeddings/visual classifiers can be added later without
+    schema changes.
+    """
+
+    __tablename__ = "video_feature_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "video_id",
+            "feature_type",
+            "feature_version",
+            "algorithm_version",
+            "source_hash",
+            name="uq_video_feature_records_version_source",
+        ),
+        Index(
+            "ix_video_feature_records_video_type_extracted",
+            "video_id",
+            "feature_type",
+            "extracted_at",
+        ),
+        Index(
+            "ix_video_feature_records_thumbnail_asset",
+            "thumbnail_asset_sha256",
+        ),
+        Index(
+            "ix_video_feature_records_thumbnail_observation",
+            "thumbnail_observation_id",
+        ),
+        CheckConstraint(
+            "confidence IS NULL OR (confidence >= 0.0 AND confidence <= 1.0)",
+            name="ck_video_feature_records_confidence",
+        ),
+        CheckConstraint(
+            "source_kind IN ("
+            "'thumbnail_asset','metadata_snapshot','video_snapshot',"
+            "'content_artifact','external','manual'"
+            ")",
+            name="ck_video_feature_records_source_kind",
+        ),
+        CheckConstraint(
+            "(source_kind = 'thumbnail_asset' AND thumbnail_asset_sha256 IS NOT NULL "
+            "AND thumbnail_observation_id IS NOT NULL AND strict_as_of_eligible = 1) "
+            "OR (source_kind <> 'thumbnail_asset' AND thumbnail_asset_sha256 IS NULL "
+            "AND thumbnail_observation_id IS NULL)",
+            name="ck_video_feature_records_source_asset",
+        ),
+        CheckConstraint(
+            "strict_as_of_eligible = 0 OR "
+            "(input_as_of IS NOT NULL AND input_as_of <= extracted_at)",
+            name="ck_video_feature_records_strict_as_of",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("videos.video_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    feature_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    feature_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ref: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    thumbnail_asset_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("thumbnail_assets.sha256", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    # Concrete observation that proves when the source image/content became
+    # available to the system. Required for thumbnail_asset features.
+    thumbnail_observation_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "video_thumbnail_observations.id",
+            ondelete="CASCADE",
+            name="fk_video_feature_records_thumbnail_observation_id",
+        ),
+        nullable=True,
+    )
+    extracted_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    input_as_of: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    # True only when the source availability time is known and consistent with
+    # extraction time. as_of queries exclude non-eligible records.
+    strict_as_of_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    result: Mapped[object] = mapped_column(JSON, nullable=False)
+    result_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    provenance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class AnalysisJob(Base):
+    """Durable analysis job queue row with lease-based single-worker claiming."""
+
+    __tablename__ = "analysis_jobs"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_analysis_jobs_dedupe_key"),
+        Index(
+            "ix_analysis_jobs_status_priority_created",
+            "status",
+            "priority",
+            "created_at",
+        ),
+        Index("ix_analysis_jobs_job_type_status", "job_type", "status"),
+        Index("ix_analysis_jobs_lease_expires_at", "lease_expires_at"),
+        Index("ix_analysis_jobs_next_attempt_at", "next_attempt_at"),
+        CheckConstraint(
+            "status IN ('pending','leased','completed','failed','cancelled')",
+            name="ck_analysis_jobs_status",
+        ),
+        CheckConstraint(
+            "attempts >= 0 AND max_attempts >= 1 AND attempts <= max_attempts",
+            name="ck_analysis_jobs_attempts",
+        ),
+        CheckConstraint(
+            "(status = 'leased' AND lease_owner IS NOT NULL "
+            "AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL "
+            "AND finished_at IS NULL) "
+            "OR (status = 'pending' AND lease_owner IS NULL AND lease_token IS NULL "
+            "AND lease_expires_at IS NULL AND finished_at IS NULL) "
+            "OR (status = 'completed' AND lease_owner IS NULL AND lease_token IS NULL "
+            "AND lease_expires_at IS NULL AND finished_at IS NOT NULL) "
+            "OR (status = 'failed' AND lease_owner IS NULL AND lease_token IS NULL "
+            "AND lease_expires_at IS NULL AND finished_at IS NOT NULL) "
+            "OR (status = 'cancelled' AND lease_owner IS NULL AND lease_token IS NULL "
+            "AND lease_expires_at IS NULL AND finished_at IS NOT NULL)",
+            name="ck_analysis_jobs_lease_state",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    dedupe_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    priority: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default=text("3")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    lease_owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Unique fencing token for each individual lease issuance. Owner ID alone
+    # is not sufficient: the same worker_id may reclaim a job after restart.
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

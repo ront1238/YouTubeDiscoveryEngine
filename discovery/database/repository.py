@@ -586,6 +586,18 @@ class Repository:
             self._apply_video_fields(entity, video)
             session.flush()
             self._record_metadata_snapshot(session, entity, run_id=run_id, captured_at=now)
+            if video.thumbnail_urls:
+                # Stage 8.1: URL metadata history only; no image is downloaded
+                # by Collector and no extra YouTube API request is made.
+                from discovery.vision.thumbnails import record_thumbnail_metadata
+
+                record_thumbnail_metadata(
+                    session,
+                    video_id=entity.video_id,
+                    thumbnails=video.thumbnail_urls,
+                    observed_at=now,
+                    run_id=run_id,
+                )
 
             if video.stats is None or not video.stats.has_measurements:
                 return False
@@ -662,7 +674,16 @@ class Repository:
             # history deduplication insensitive to API order changes.
             entity.tags = sorted(set(video.tags))
         if video.topic_categories is not None:
-            entity.topic_categories = list(video.topic_categories)
+            # Three API states are distinct:
+            # * None  -> field absent: keep previously known value;
+            # * ()    -> present but empty: do not silently erase known non-empty
+            #            categories; establish a known-empty value only when
+            #            nothing was known before;
+            # * data  -> replace with the new confirmed categories.
+            if len(video.topic_categories) > 0:
+                entity.topic_categories = list(video.topic_categories)
+            elif entity.topic_categories is None:
+                entity.topic_categories = []
         # "unknown" means duration was unavailable; it must not erase a known
         # heuristic classification or its estimate flag from an earlier refresh.
         if video.format != "unknown" or entity.format is None:
@@ -1793,6 +1814,8 @@ METADATA_FIELDS = (
     "duration_seconds",
     "title",
     "tags",
+    "description",
+    "topic_categories",
     "channel_id",
 )
 CHANNEL_METADATA_FIELDS = ("title", "published_at", "country")

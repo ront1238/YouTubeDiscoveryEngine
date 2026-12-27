@@ -33,7 +33,15 @@ STAGE7_TABLES: tuple[str, ...] = (
     "monitor_alert_state",
     "telegram_updates",
 )
-STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011"})
+STAGE8_TABLES: tuple[str, ...] = (
+    "thumbnail_assets",
+    "video_thumbnail_observations",
+    "video_feature_records",
+    "analysis_jobs",
+)
+_STAGE8_METADATA_COLUMNS = ("description", "topic_categories")
+STAGE8_SCHEMA_VERSION = "0012"
+STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011", "0012"})
 
 _CHECK_NAME_RE = re.compile(
     r"CONSTRAINT\s+[\"`\[]?(?P<name>[A-Za-z0-9_]+)[\"`\]]?\s+CHECK\b",
@@ -111,14 +119,28 @@ def _expected_table_schema(table: Table) -> dict[str, object]:
 
 
 def _expected_schema(
-    *, include_stage7: bool = True
+    *, include_stage7: bool = True, include_stage8: bool = True
 ) -> dict[str, dict[str, object]]:
-    excluded = set() if include_stage7 else set(STAGE7_TABLES)
-    return {
-        table.name: _expected_table_schema(table)
-        for table in Base.metadata.sorted_tables
-        if table.name not in excluded
-    }
+    excluded = set()
+    if not include_stage7:
+        excluded.update(STAGE7_TABLES)
+    if not include_stage8:
+        excluded.update(STAGE8_TABLES)
+    schema: dict[str, dict[str, object]] = {}
+    for table in Base.metadata.sorted_tables:
+        if table.name in excluded:
+            continue
+        expected = _expected_table_schema(table)
+        if table.name == "video_metadata_snapshots" and not include_stage8:
+            # Pre-0012 backups legitimately lack the Stage 8.1 nullable
+            # columns; they must remain verifiable after upgrading the code.
+            columns = dict(expected["columns"])  # type: ignore[arg-type]
+            for column_name in _STAGE8_METADATA_COLUMNS:
+                columns.pop(column_name, None)
+            expected = dict(expected)
+            expected["columns"] = columns
+        schema[table.name] = expected
+    return schema
 
 
 def _open_for_read(path: Path) -> sqlite3.Connection:
@@ -300,7 +322,11 @@ def _validate_schema(
     expected_schema_version: str | None = None,
 ) -> str | None:
     legacy_schema = expected_schema_version in {"0009", "0010"}
-    expected = _expected_schema(include_stage7=not legacy_schema)
+    include_stage8 = expected_schema_version not in {"0009", "0010", "0011"}
+    expected = _expected_schema(
+        include_stage7=not legacy_schema,
+        include_stage8=include_stage8,
+    )
     if stage6_only:
         required_stage6 = list(STAGE6_TABLES)
         missing_stage6 = [name for name in required_stage6 if name not in tables]

@@ -10,7 +10,7 @@
 3. Проверь конфигурацию без сетевых запросов:
    ```powershell
    .\.venv\Scripts\python.exe main.py migrate
-   .\.venv\Scripts\python.exe -m alembic current      # ожидается 0011 (head)
+   .\.venv\Scripts\python.exe -m alembic current      # ожидается 0012 (head)
    .\.venv\Scripts\python.exe -m alembic check
    .\.venv\Scripts\python.exe main.py ai config
    .\.venv\Scripts\python.exe main.py ai provider     # AI disabled — это нормально

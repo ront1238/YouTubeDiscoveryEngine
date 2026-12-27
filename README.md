@@ -1,11 +1,16 @@
-# YouTube Discovery Engine — этапы 1–7 (AI Analyst + локальный Telegram-мониторинг)
+# YouTube Discovery Engine — этапы 1–7 + Stage 8.1 (Data Foundation)
 
 Локальное Python-приложение для сбора публичных данных YouTube через YouTube Data API v3,
 накопления истории статистики в SQLite, расчёта динамики роста видео, обнаружения
 формирующихся тематических трендов, оценки перспективности входа в контентные
 направления, AI Analyst анализа и непрерывного локального мониторинга с Telegram-алертами.
 
-Текущее состояние: Stage 1–7 реализованы. Схема БД — Alembic `0011` (head). AI Analyst
+Текущее состояние: Stages 1–7 и Stage 8.1 (Data Foundation) реализованы. Схема БД —
+Alembic `0012` (head). Stage 8.1 добавляет только фундамент данных для будущего Viral
+Pattern Intelligence: исторические description/topicCategories, локальное
+content-addressed хранилище превью, версионируемые признаки и очередь analysis jobs.
+Алгоритмы распознавания, worker-процессы и новые уведомления в 8.1 не подключены.
+AI Analyst
 работает детерминированно без AI-ключей и может быть дополнительно подключён к
 OpenAI-compatible или локальному провайдеру через явную конфигурацию окружения. AI
 отключён по умолчанию, платные запросы автоматически не выполняются. `python main.py
@@ -242,6 +247,42 @@ monitor` запускает непрерывный локальный монит
   сообщения и YouTube-квота в тестах не расходуются. Подробная инструкция по созданию
   бота, Chat ID, настройкам и эксплуатации — в [docs/MONITORING.md](docs/MONITORING.md).
 
+### Stage 8.1 — Data Foundation
+
+- **Исторические метаданные:** `video_metadata_snapshots` хранит nullable `description`
+  и `topic_categories`; новые версии создаются только при фактическом изменении.
+  Старые строки остаются `NULL` (неизвестно), отсутствующие поля API не затирают
+  известные значения. Collector не делает дополнительных запросов: `snippet.thumbnails`
+  уже приходит в существующем `videos.list`.
+- **Thumbnail storage:** `thumbnail_assets` + `video_thumbnail_observations` + локальные
+  файлы `data/thumbnails/aa/bb/<sha256>.<ext>` (внутри репозитория разрешены только
+  `data/` или `media/`; внешняя директория тоже допустима). URL, время наблюдения,
+  фактические байты и SHA-256 разделены; `source_url` — запрошенный URL, `final_url` —
+  после проверенных редиректов. Разрешены только HTTPS URL ожидаемых YouTube thumbnail
+  hosts, JPEG/PNG/WebP с полной проверкой декодируемости через Pillow 13.0.0, лимиты
+  размера/пикселей и streaming-read. Файл пишется атомарно (`fsync` + rename), asset и
+  observation коммитятся одной транзакцией. `304` принимается только после реально
+  отправленного условного запроса и повторной проверки файла/SHA-256; повреждённый
+  asset изолируется в `.quarantine` с `reason.json`, затем перезагружается.
+  `ThumbnailStore.reconcile()` обнаруживает orphan-файлы/.tmp/asset без ссылок и
+  observation с отсутствующим файлом (по умолчанию dry-run). Collector только
+  записывает URL-метаданные; загрузка выполняется отдельно и только по явному вызову.
+- **Feature storage:** `video_feature_records` — неизменяемые версионируемые результаты
+  (`feature_type`, `feature_version`, `algorithm_version`, источник, `extracted_at`,
+  `input_as_of`, `strict_as_of_eligible`, confidence, result/result_hash, provenance,
+  ссылка на thumbnail asset и конкретное наблюдение). Для `thumbnail_asset` обязательны
+  `thumbnail_observation_id` и временная согласованность с первым наблюдением; признаки
+  с неизвестным временем источника хранятся, но помечаются
+  `strict_as_of_eligible=False` и исключаются из `as_of`-выборок. Алгоритмы
+  OCR/pHash/embeddings/категорий/описаний в 8.1 не реализованы.
+- **Analysis jobs:** `analysis_jobs` — durable очередь с dedupe key, приоритетом,
+  попытками, `next_attempt_at`, lease владельцем/сроком и fencing token
+  `lease_token`. Каждый `claim()` выдаёт новый токен; `renew_lease/complete/fail`
+  требуют его, поэтому даже тот же `worker_id` не может изменить новую попытку старым
+  выполнением. `AnalysisJobStore` использует `BEGIN IMMEDIATE`; worker-процесс и
+  интеграция с `MonitorRuntime` в 8.1 не подключены.
+- Подробности и ограничения: [docs/STAGE8.md](docs/STAGE8.md). Миграция — `0012`.
+
 ## Установка (Windows PowerShell)
 
 ```powershell
@@ -257,14 +298,14 @@ notepad .env
 В `.env` вставь ключ в `YOUTUBE_API_KEY`. Для офлайн-команд (`migrate`, `report`,
 `runs`, `queries`, `analytics`, `trends`, `opportunities`) ключ не нужен.
 Runtime-зависимости находятся в `requirements.txt` (SQLAlchemy, Alembic, Pydantic
-Settings, requests, tzdata).
+Settings, requests, Pillow 13.0.0, tzdata).
 
 ## Быстрый старт
 
 CLI автоматически применяет миграции перед выполнением команды.
 
 ```powershell
-python main.py migrate                  # миграции; текущая ревизия 0011
+python main.py migrate                  # миграции; текущая ревизия 0012
 python main.py queries list             # поисковые профили
 python main.py discover                 # сбор новых видео и каналов
 python main.py refresh                  # известные каналы + видео
@@ -1208,7 +1249,7 @@ Run #12 [discover] status=partial, errors=1
 
 ## База данных
 
-SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0011` (`alembic_version`).
+SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0012` (`alembic_version`).
 
 | Таблица | Назначение |
 |---|---|
@@ -1285,10 +1326,15 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0011` (`alembic_ve
   `monitor_alert_state`, `telegram_updates`. Существующие таблицы/данные Stage 1–6 не
   изменяются; `downgrade 0011 → 0010` удаляет только таблицы мониторинга, сохраняя
   историю Stage 1–6. Миграции `0001–0010` не изменялись.
+- `0012` — Stage 8.1 Data Foundation: nullable `description`/`topic_categories` в
+  `video_metadata_snapshots` (старые строки остаются NULL, backfill отсутствует) и
+  новые таблицы `thumbnail_assets`, `video_thumbnail_observations`,
+  `video_feature_records`, `analysis_jobs`. `downgrade 0012 → 0011` удаляет только
+  объекты Stage 8.1 и сохраняет данные Stage 1–7. Миграции `0001–0011` не изменялись.
 
 ```powershell
 .\.venv\Scripts\python.exe -m alembic upgrade head
-.\.venv\Scripts\python.exe -m alembic current      # 0011 (head)
+.\.venv\Scripts\python.exe -m alembic current      # 0012 (head)
 .\.venv\Scripts\python.exe -m alembic check
 ```
 
@@ -1300,8 +1346,9 @@ constraints ledger; ниже `0009` — таблицы AI Analyst; ниже `000
 таблицы Opportunity Engine; ниже `0006` удаляет таблицы трендов и колонку
 `video_metadata_snapshots.tags`; ниже `0005` — историю метаданных видео и поля
 `video_metrics`; ниже `0004` — таблицы аналитики; ниже `0003` — поля/таблицы Stage 2;
-ниже `0002` — историю каналов и `collection_runs`. `downgrade` ниже `0011` удаляет
-таблицы мониторинга (история алертов/состояние мониторинга), ниже `0010` удаляет CHECK
+ниже `0002` — историю каналов и `collection_runs`. `downgrade` ниже `0012` удаляет
+объекты Stage 8.1 (миниатюры, признаки, очередь задач) и новые поля metadata snapshots;
+ниже `0011` удаляет таблицы мониторинга (история алертов/состояние мониторинга), ниже `0010` удаляет CHECK
 constraints ledger; ниже `0009` — таблицы AI Analyst; ниже `0008` удаляет историю
 метаданных каналов и колонку `channel_metadata_snapshot_ids`; ниже `0007` удаляет
 таблицы Opportunity Engine; ниже `0006` удаляет таблицы трендов и колонку
@@ -1620,7 +1667,9 @@ alembic/versions/               0001 legacy, 0002 normalized, 0003 collector, 00
                                 0005 metadata history, 0006 trend discovery,
                                 0007 opportunity engine, 0008 channel metadata history,
                                 0009 AI Analyst foundation, 0010 AI ledger CHECK constraints,
-                                0011 local monitoring + Telegram
+                                0011 local monitoring + Telegram,
+                                0012 Stage 8.1 data foundation (thumbnails/features/jobs)
+docs/STAGE8.md                  Stage 8.1: thumbnails, feature storage, analysis jobs, limits
 docs/OPERATIONS.md               безопасный первый запуск, эксплуатация, backup/restore, диагностика
 docs/MONITORING.md               BotFather, Chat ID, .env, команды, алерты, перезапуск и ограничения
 tests/                          pytest + mock API + end-to-end/audit/regression fixtures

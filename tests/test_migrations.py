@@ -151,7 +151,7 @@ def _assert_aware_utc(value):
 def test_upgrade_clean_database_creates_normalized_schema(tmp_path):
     path = tmp_path / "clean.db"
     url = sqlite_url(path)
-    assert get_head_revision() == "0011"
+    assert get_head_revision() == "0012"
 
     upgrade_database(url)
     db = Database(url)
@@ -189,8 +189,12 @@ def test_upgrade_clean_database_creates_normalized_schema(tmp_path):
             "monitor_alerts",
             "monitor_alert_state",
             "telegram_updates",
+            "thumbnail_assets",
+            "video_thumbnail_observations",
+            "video_feature_records",
+            "analysis_jobs",
         }
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
 
         video_columns = {col["name"] for col in inspector.get_columns("videos")}
         assert "subscriber_count" not in video_columns
@@ -269,7 +273,7 @@ def test_upgrade_is_idempotent_on_clean_database(tmp_path):
     upgrade_database(url)
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM videos")).scalar_one() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM search_queries")).scalar_one() == 12
@@ -285,7 +289,7 @@ def test_upgrade_existing_legacy_database_preserves_and_normalizes_data(tmp_path
 
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             channels = {c.channel_id: c for c in session.query(Channel).all()}
             videos = {v.video_id: v for v in session.query(Video).all()}
@@ -415,7 +419,7 @@ def test_failed_data_migration_rolls_back_all_ddl_and_preserves_legacy_data(tmp_
     upgrade_database(url)
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.engine.connect() as connection:
             assert connection.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 6
             assert connection.execute(text("SELECT COUNT(*) FROM search_queries")).scalar_one() == 12
@@ -460,7 +464,7 @@ def test_downgrade_to_legacy_and_upgrade_again(tmp_path, clock):
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM channels")).scalar_one() == 1
             assert conn.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 1
@@ -509,7 +513,7 @@ def test_upgrade_0002_to_0003_preserves_existing_rows_and_applies_defaults(tmp_p
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             channel = session.get(Channel, "c1")
             assert channel.title == "Existing channel"
@@ -604,7 +608,7 @@ def test_upgrade_0003_to_0004_preserves_existing_rows_and_adds_analytics_tables(
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             assert session.get(Channel, "c1").title == "Existing channel"
             assert session.get(Video, "v1").format == "long_form"
@@ -636,7 +640,7 @@ def test_upgrade_0003_to_0004_preserves_existing_rows_and_adds_analytics_tables(
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 1
             assert conn.execute(text("SELECT COUNT(*) FROM analytics_runs")).scalar_one() == 0
@@ -684,7 +688,7 @@ def test_upgrade_0004_to_0005_adds_metadata_history_without_fabricating_old_rows
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             assert session.get(Video, "v1").title == "Existing video"
             # Existing videos do not receive a fabricated, backdated metadata version.
@@ -717,7 +721,7 @@ def test_upgrade_0004_to_0005_adds_metadata_history_without_fabricating_old_rows
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             assert session.query(VideoMetadataSnapshot).count() == 0
             assert session.get(VideoMetric, 11).latest_views == 1000
@@ -760,7 +764,7 @@ def test_upgrade_0005_to_0006_adds_trend_tables_and_tags_without_touching_data(t
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             assert session.get(Video, "v1").title == "Existing video"
             metadata = session.get(VideoMetadataSnapshot, 4)
@@ -794,7 +798,7 @@ def test_upgrade_0005_to_0006_adds_trend_tables_and_tags_without_touching_data(t
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             assert session.get(VideoMetadataSnapshot, 4).tags is None
             assert session.query(TrendRun).count() == 0
@@ -936,7 +940,7 @@ def test_upgrade_0006_to_0007_adds_opportunity_tables_and_preserves_trend_data(
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             trend = session.get(Trend, 1)
             assert trend is not None and trend.trend_key == trend_key
@@ -976,7 +980,7 @@ def test_upgrade_0006_to_0007_adds_opportunity_tables_and_preserves_trend_data(
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         with db.session() as session:
             assert session.query(Trend).count() == 1
             assert session.query(OpportunityRun).count() == 0
@@ -1073,7 +1077,7 @@ def test_upgrade_0007_to_0008_adds_channel_metadata_history_without_fabricating_
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         inspector = inspect(db.engine)
         assert "channel_metadata_snapshots" in inspector.get_table_names()
         assert "ai_runs" in inspector.get_table_names()

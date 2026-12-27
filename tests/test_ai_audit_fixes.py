@@ -707,7 +707,7 @@ def test_backup_rejects_fake_schema_accepts_0009_and_handles_wal_checksums(tmp_p
             )
         backup_path = tmp_path / "stage6_wal_backup.sqlite"
         backup = create_stage6_backup(db, backup_path, clock=clock)
-        assert backup["schema_version"] == "0011"
+        assert backup["schema_version"] == "0012"
         assert backup["table_counts"] == {name: 0 for name in STAGE6_TABLES}
         assert backup["created_at"] == AS_OF.isoformat()
         backup_conn = sqlite3.connect(backup_path)

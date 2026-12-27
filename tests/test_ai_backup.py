@@ -25,7 +25,7 @@ def test_stage6_backup_is_verified_and_does_not_overwrite_by_default(tmp_path, r
     assert destination.exists()
     assert backup["path"] == str(destination.resolve())
     assert backup["integrity_check"] == "ok"
-    assert backup["schema_version"] == "0011"
+    assert backup["schema_version"] == "0012"
     assert set(backup["table_counts"]) == set(STAGE6_TABLES)
     assert backup["created_at"] == AS_OF.isoformat()
 

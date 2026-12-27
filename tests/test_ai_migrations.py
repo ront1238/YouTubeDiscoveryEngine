@@ -5,7 +5,11 @@ from decimal import Decimal
 
 from sqlalchemy import inspect, text
 
-from discovery.ai.backup import create_stage6_backup, verify_stage6_backup
+from discovery.ai.backup import (
+    STAGE8_TABLES,
+    create_stage6_backup,
+    verify_stage6_backup,
+)
 from discovery.database import Database, Repository, VideoData, VideoStats
 from discovery.database.migrations import (
     downgrade_database,
@@ -40,6 +44,7 @@ def _stage15_schema(db: Database) -> dict[str, object]:
         if name != "alembic_version"
         and name not in AI_TABLES
         and name not in MONITOR_TABLES
+        and name not in STAGE8_TABLES
         and not name.startswith("sqlite_")
     )
     schema: dict[str, object] = {}
@@ -52,6 +57,10 @@ def _stage15_schema(db: Database) -> dict[str, object]:
                 str(column.get("default")),
             )
             for column in inspector.get_columns(table)
+            if not (
+                table == "video_metadata_snapshots"
+                and column["name"] in {"description", "topic_categories"}
+            )
         ]
         indexes = sorted(
             (
@@ -93,20 +102,37 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
         schema_before = _stage15_schema(db)
         assert all(table not in schema_before for table in AI_TABLES)
 
-        repository = Repository(db, clock=clock)
-        run_id = repository.start_run("seed_stage1_5")
-        repository.upsert_video(
-            VideoData(
-                "legacy_video",
-                channel_id="legacy_channel",
-                channel_title="Legacy Channel",
-                title="Legacy video",
-                published_at=AS_OF - timedelta(days=1),
-                stats=VideoStats(1000, 10, 2),
-            ),
-            run_id=run_id,
-        )
-        repository.finish_run(run_id)
+        # Seed Stage 1-5 data with raw SQL: the current ORM Repository expects
+        # the Stage 8.1 schema and must not run before migration 0012.
+        import sqlite3
+
+        seed_connection = sqlite3.connect(path)
+        try:
+            seed_connection.execute(
+                "INSERT INTO channels(channel_id,title,created_at,updated_at,tracked) "
+                "VALUES (?,?,?,?,1)",
+                ("legacy_channel", "Legacy Channel", "2026-01-01 10:00:00.000000", "2026-01-01 10:00:00.000000"),
+            )
+            seed_connection.execute(
+                "INSERT INTO videos(video_id,channel_id,channel_title,title,description,published_at,"
+                "video_url,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    "legacy_video", "legacy_channel", "Legacy Channel", "Legacy video", "Legacy description",
+                    "2025-12-31 12:00:00.000000", "https://www.youtube.com/watch?v=legacy_video",
+                    "2026-01-01 10:00:00.000000", "2026-01-01 10:00:00.000000",
+                ),
+            )
+            seed_connection.execute(
+                "INSERT INTO collection_runs(id,command,started_at,finished_at,status) "
+                "VALUES (1,'seed_stage1_5','2026-01-01 10:00:00.000000','2026-01-01 10:01:00.000000','completed')"
+            )
+            seed_connection.execute(
+                "INSERT INTO video_snapshots(video_id,run_id,captured_at,view_count,like_count,comment_count) "
+                "VALUES ('legacy_video',1,'2026-01-01 10:00:00.000000',1000,10,2)"
+            )
+            seed_connection.commit()
+        finally:
+            seed_connection.close()
         counts_before = _stage15_counts(db)
         assert counts_before["videos"] == 1
         assert counts_before["channels"] == 1
@@ -124,7 +150,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         assert _stage15_schema(db) == schema_before
         assert _stage15_counts(db) == counts_before
         inspector = inspect(db.engine)
@@ -186,7 +212,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
         assert call_id > 0
         backup = create_stage6_backup(db, backup_path, clock=clock)
         assert backup["integrity_check"] == "ok"
-        assert backup["schema_version"] == "0011"
+        assert backup["schema_version"] == "0012"
         assert backup["table_counts"] == {
             "ai_runs": 1,
             "ai_analyses": 1,
@@ -196,7 +222,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
         }
         verified = verify_stage6_backup(backup_path)
         assert verified["table_counts"] == backup["table_counts"]
-        assert verified["schema_version"] == "0011"
+        assert verified["schema_version"] == "0012"
     finally:
         db.dispose()
 
@@ -223,7 +249,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0011"
+        assert get_schema_version(db.engine) == "0012"
         assert _stage15_schema(db) == schema_before
         assert _stage15_counts(db) == counts_before
         tables = set(inspect(db.engine).get_table_names())
