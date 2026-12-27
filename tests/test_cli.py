@@ -85,7 +85,7 @@ def test_migrate_works_without_youtube_api_key(monkeypatch, tmp_path, capsys):
 
     db = Database(sqlite_url(tmp_path / "cli.db"))
     try:
-        assert get_schema_version(db.engine) == "0012"
+        assert get_schema_version(db.engine) == "0013"
     finally:
         db.dispose()
 

@@ -81,7 +81,7 @@ def test_monitor_cli_checks_availability_prints_config_without_token_and_runs(
     assert called and called[0]["monitoring_active"] is False
     assert fake_youtube.video_calls == [["dQw4w9WgXcQ"]]
     with Database(sqlite_url(tmp_path / "cli_monitor.db")) as db:
-        assert get_schema_version(db.engine) == "0012"
+        assert get_schema_version(db.engine) == "0013"
         with db.session() as session:
             state = session.get(MonitorState, 1)
             assert state is not None

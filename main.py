@@ -53,6 +53,13 @@ from discovery.opportunities import (
     OpportunityResult,
     select_opportunities,
 )
+from discovery.patterns import (
+    BudgetGuard,
+    Stage8Config,
+    Stage8Scheduler,
+    Stage8Worker,
+)
+from discovery.vision.thumbnails import ThumbnailStore
 from discovery.trends import (
     TREND_SORT_FIELDS,
     TREND_STATUSES,
@@ -352,6 +359,54 @@ def _add_ai_arguments(sub) -> None:
     backup_parser.add_argument("--overwrite", action="store_true")
 
 
+def _add_stage8_arguments(sub) -> None:
+    stage8 = sub.add_parser(
+        "stage8",
+        aliases=["patterns"],
+        help="Stage 8 local pattern foundation: config, worker, budget, jobs",
+    )
+    stage8_sub = stage8.add_subparsers(dest="stage8_command", required=True)
+
+    stage8_sub.add_parser(
+        "config", help="Show safe Stage 8 configuration (no database/network)"
+    )
+
+    status = stage8_sub.add_parser(
+        "status", help="Show analysis job counts and Budget Guard status"
+    )
+    status.add_argument("--json", action="store_true", dest="as_json")
+
+    budget = stage8_sub.add_parser(
+        "budget", help="Show persistent Budget Guard consumption and reserves"
+    )
+    budget.add_argument("--json", action="store_true", dest="as_json")
+    budget.add_argument("--events", type=int_between(1, 500), default=0)
+
+    enqueue = stage8_sub.add_parser(
+        "enqueue", help="Enqueue thumbnail/metadata jobs for one stored video"
+    )
+    enqueue.add_argument("video_id")
+    enqueue.add_argument("--variant", action="append", dest="variants", default=None)
+    enqueue.add_argument("--priority", type=int, default=0)
+
+    reconcile = stage8_sub.add_parser(
+        "reconcile-thumbnails",
+        help="Report (or apply) thumbnail storage reconciliation (dry-run by default)",
+    )
+    reconcile.add_argument("--apply", action="store_true")
+    reconcile.add_argument("--min-age-seconds", type=int_between(0, 31_536_000), default=3600)
+
+    worker = stage8_sub.add_parser(
+        "worker",
+        help="Run the durable Stage 8 analysis worker (requires S8_WORKER_ENABLED=true)",
+    )
+    worker.add_argument("--once", action="store_true", help="process at most one job")
+    worker.add_argument("--max-jobs", type=positive_int, default=None)
+    worker.add_argument("--worker-id", default=None)
+    worker.add_argument("--poll-interval", type=float_between(0.0, 300.0), default=None)
+    worker.add_argument("--concurrency", type=int_between(1, 16), default=None)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="YouTube Discovery Engine")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -437,6 +492,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     _add_ai_arguments(sub)
+    _add_stage8_arguments(sub)
 
     run = sub.add_parser("run", help="Run discover, refresh, analytics and report")
     _add_discover_arguments(run)
@@ -2199,6 +2255,176 @@ def _handle_monitor(
         runtime.close()
 
 
+def _handle_stage8(args: argparse.Namespace, repository: Repository | None) -> int:
+    action = str(args.stage8_command)
+    config = Stage8Config()
+    if action == "config":
+        print("STAGE 8 CONFIGURATION (local-only defaults; no paid calls)")
+        print(f"  thumbnail_storage_dir: {config.thumbnail_storage_dir}")
+        print(f"  thumbnail_max_bytes: {config.thumbnail_max_bytes}")
+        print(f"  thumbnail_max_pixels: {config.thumbnail_max_pixels}")
+        print(f"  worker_enabled: {'yes' if config.worker_enabled else 'no'}")
+        print(f"  worker_max_concurrency: {config.worker_max_concurrency}")
+        print(f"  worker_poll_interval_seconds: {config.worker_poll_interval_seconds}")
+        print(f"  job_lease_seconds: {config.job_lease_seconds}")
+        print(f"  job_max_attempts: {config.job_max_attempts}")
+        print(
+            f"  job_backoff: base={config.job_retry_base_seconds}s "
+            f"max={config.job_retry_max_seconds}s"
+        )
+        print(f"  budget_max_tasks_per_day: {config.budget_max_tasks_per_day}")
+        print(
+            f"  budget_max_image_fetches_per_day: {config.budget_max_image_fetches_per_day}"
+        )
+        print(
+            f"  budget_max_image_decodes_per_day: {config.budget_max_image_decodes_per_day}"
+        )
+        print(
+            f"  budget_max_vision_calls_per_day: {config.budget_max_vision_calls_per_day}"
+        )
+        print(
+            "  budget_max_paid_cost_micros_per_day: "
+            f"{config.budget_max_paid_cost_micros_per_day}"
+        )
+        print(
+            "  vision_adapter_enabled: "
+            f"{'yes' if config.vision_adapter_enabled else 'no'}"
+        )
+        return 0
+    if repository is None:
+        raise ValueError("Stage 8 command requires a database")
+    db = repository.db
+    if action in {"status", "budget"}:
+        guard = BudgetGuard(db, config)
+        budget_status = guard.status(now=utc_now())
+        if action == "status":
+            from discovery.patterns.jobs import AnalysisJobStore
+
+            payload = {
+                "jobs": AnalysisJobStore(
+                    db,
+                    lease_seconds=config.job_lease_seconds,
+                    max_attempts=config.job_max_attempts,
+                    retry_base_seconds=config.job_retry_base_seconds,
+                    retry_max_seconds=config.job_retry_max_seconds,
+                ).status_counts(),
+                "budget": budget_status,
+            }
+        else:
+            payload = {"budget": budget_status}
+            if args.events:
+                payload["events"] = guard.list_events(limit=args.events)
+        if getattr(args, "as_json", False):
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            return 0
+        if "jobs" in payload:
+            print("ANALYSIS JOBS")
+            for name, count in payload["jobs"].items():
+                print(f"  {name}: {count}")
+        budget_data = payload["budget"]
+        print(f"BUDGET GUARD ({budget_data['period_key']} UTC)")
+        for resource in (
+            "tasks",
+            "image_fetches",
+            "image_decodes",
+            "vision_calls",
+            "paid_cost_micros",
+        ):
+            print(
+                f"  {resource}: consumed={budget_data['consumed'][resource]}, "
+                f"active={budget_data['active_reserved'][resource]}, "
+                f"expired={budget_data['expired_reserved'][resource]}, "
+                f"available={budget_data['available'][resource]}, "
+                f"limit={budget_data['limits'][resource]}"
+            )
+        if "events" in payload:
+            print("RECENT BUDGET EVENTS")
+            for event in payload["events"]:
+                print(
+                    f"  #{event['id']} {event['event_type']} "
+                    f"key={event['reservation_key']} resources={event['resources']}"
+                )
+        return 0
+    if action == "enqueue":
+        scheduler = Stage8Scheduler(db, config)
+        variants = args.variants or ["maxres"]
+        result = scheduler.enqueue_for_video(
+            args.video_id, variants=variants, priority=args.priority
+        )
+        print(f"Stage 8 enqueue for {result['video_id']}:")
+        for item in result["thumbnail_jobs"]:
+            job = item["job"]
+            print(
+                f"  thumbnail_fetch job #{job['id']} "
+                f"{'created' if item['created'] else 'already exists'}"
+            )
+        for variant in result["missing_variants"]:
+            print(f"  no URL metadata for variant {variant}")
+        metadata_job = result["metadata_job"]
+        if metadata_job is not None:
+            job = metadata_job["job"]
+            print(
+                f"  metadata features job #{job['id']} "
+                f"{'created' if metadata_job['created'] else 'already exists'}"
+            )
+        return 0
+    if action == "reconcile-thumbnails":
+        store = ThumbnailStore(db, config)
+        report = store.reconcile(
+            dry_run=not bool(args.apply),
+            min_age_seconds=int(args.min_age_seconds),
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        return 0
+    if action == "worker":
+        if not config.worker_enabled:
+            print(
+                "Stage 8 worker is disabled by default. "
+                "Explicitly enable it with S8_WORKER_ENABLED=true in the environment "
+                "or .env, then run `python main.py stage8 worker`.",
+                file=sys.stderr,
+            )
+            return 2
+        worker = Stage8Worker(
+            db,
+            config,
+            worker_id=args.worker_id,
+            concurrency=args.concurrency,
+            poll_interval=args.poll_interval,
+            logger=print,
+            clock=utc_now,
+        )
+        if args.once:
+            result = worker.run_once()
+            print(
+                json.dumps(
+                    result.as_dict() if result is not None else None,
+                    ensure_ascii=False,
+                    indent=2,
+                    default=str,
+                )
+            )
+            return 0
+        print(
+            f"STAGE 8 WORKER STARTED worker_id={worker.worker_id} "
+            f"concurrency={worker.concurrency} max_jobs={args.max_jobs}"
+        )
+        try:
+            stats = worker.run(max_jobs=args.max_jobs)
+        except KeyboardInterrupt:
+            worker.request_stop()
+            print("\nCtrl+C received; stopping worker after current job...")
+            return 0
+        print(
+            "STAGE 8 WORKER STOPPED "
+            f"processed={stats['processed']} completed={stats['completed']} "
+            f"failed={stats['failed']} pending={stats['pending']} "
+            f"lease_lost={stats['lease_lost']} budget_denied={stats['budget_denied']}"
+        )
+        return 0
+    raise ValueError(f"Unsupported stage8 action: {action}")
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -2216,6 +2442,24 @@ def main(argv: list[str] | None = None) -> int:
             monitoring_config.require_allowed_chat_ids()
         except (ValidationError, MonitoringConfigurationError) as exc:
             print(f"Monitoring configuration error:\n{exc}", file=sys.stderr)
+            return 2
+
+    if args.command in {"stage8", "patterns"}:
+        try:
+            stage8_precheck = Stage8Config()
+        except ValidationError as exc:
+            print(f"Stage 8 configuration error:\n{exc}", file=sys.stderr)
+            return 2
+        if (
+            getattr(args, "stage8_command", None) == "worker"
+            and not stage8_precheck.worker_enabled
+        ):
+            print(
+                "Stage 8 worker is disabled by default. "
+                "Explicitly enable it with S8_WORKER_ENABLED=true in the environment "
+                "or .env, then run `python main.py stage8 worker`.",
+                file=sys.stderr,
+            )
             return 2
 
     needs_api = args.command in {"discover", "refresh", "channels", "run", "monitor"}
@@ -2238,6 +2482,11 @@ def main(argv: list[str] | None = None) -> int:
     # also must not trigger the automatic upgrade that other CLI commands do.
     if ai_command in {"config", "provider"}:
         return _handle_ai(args, None)
+    if (
+        args.command in {"stage8", "patterns"}
+        and getattr(args, "stage8_command", None) == "config"
+    ):
+        return _handle_stage8(args, None)
     try:
         if ai_command != "backup":
             # Migrations are idempotent and do not require a YouTube API key.
@@ -2259,6 +2508,9 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.command in {"ai", "analyst"}:
                 return _handle_ai(args, repository)
+
+            if args.command in {"stage8", "patterns"}:
+                return _handle_stage8(args, repository)
 
             if args.command in {"runs", "report"}:
                 _handle_runs(args, repository, args.command)

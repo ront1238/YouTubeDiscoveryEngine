@@ -395,9 +395,9 @@ def test_backup_can_restore_and_be_used_on_an_isolated_database(tmp_path, reposi
     backup_path = tmp_path / "restore_source.sqlite"
     created = create_database_backup(repository.db, backup_path, clock=clock)
     assert created["integrity_check"] == "ok"
-    assert created["schema_version"] == "0012"
+    assert created["schema_version"] == "0013"
     verified = verify_stage6_backup(backup_path)
-    assert verified["schema_version"] == "0012"
+    assert verified["schema_version"] == "0013"
 
     # Restore means copying the backup file to a new location and opening it as
     # a normal writable database with intact schema/data.
@@ -405,7 +405,7 @@ def test_backup_can_restore_and_be_used_on_an_isolated_database(tmp_path, reposi
     restored_path.write_bytes(backup_path.read_bytes())
     url = sqlite_url(restored_path)
     with Database(url) as restored_db:
-        assert get_schema_version(restored_db.engine) == "0012"
+        assert get_schema_version(restored_db.engine) == "0013"
         restored_repo = Repository(restored_db, clock=clock)
         assert any(
             query["phrase"] == "backup restore query"

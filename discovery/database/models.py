@@ -1943,3 +1943,105 @@ class AnalysisJob(Base):
         UTCDateTime(), nullable=True
     )
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+class Stage8BudgetReservation(Base):
+    """Persistent reservation/usage record of the Stage 8 Budget Guard.
+
+    Statuses are disjoint:
+    * ``active``    -> resources are reserved but not yet spent;
+    * ``committed`` -> ``actual_resources`` are actual consumption;
+    * ``released``  -> reservation was explicitly returned before work;
+    * ``expired``   -> reservation TTL elapsed and it was released lazily.
+    """
+
+    __tablename__ = "stage8_budget_reservations"
+    __table_args__ = (
+        UniqueConstraint(
+            "reservation_key",
+            name="uq_stage8_budget_reservations_key",
+        ),
+        CheckConstraint(
+            "status IN ('active','committed','released','expired')",
+            name="ck_stage8_budget_reservations_status",
+        ),
+        CheckConstraint(
+            "(status = 'active' AND finalized_at IS NULL "
+            "AND actual_resources IS NULL AND expires_at > created_at) "
+            "OR (status = 'committed' AND finalized_at IS NOT NULL "
+            "AND actual_resources IS NOT NULL) "
+            "OR (status IN ('released','expired') AND finalized_at IS NOT NULL "
+            "AND actual_resources IS NULL)",
+            name="ck_stage8_budget_reservations_state",
+        ),
+        Index(
+            "ix_stage8_budget_reservations_period_status",
+            "period_key",
+            "status",
+        ),
+        Index("ix_stage8_budget_reservations_job_id", "job_id"),
+        Index("ix_stage8_budget_reservations_expires_at", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    reservation_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    job_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "analysis_jobs.id",
+            ondelete="SET NULL",
+            name="fk_stage8_budget_reservations_job_id",
+        ),
+        nullable=True,
+    )
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    period_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    reserved_resources: Mapped[dict] = mapped_column(JSON, nullable=False)
+    actual_resources: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    finalized_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(), nullable=True
+    )
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class Stage8BudgetEvent(Base):
+    """Append-only transparent journal of Budget Guard decisions."""
+
+    __tablename__ = "stage8_budget_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ("
+            "'reserved','denied','committed','released','expired','renewed','consumed'"
+            ")",
+            name="ck_stage8_budget_events_event_type",
+        ),
+        Index(
+            "ix_stage8_budget_events_period_type",
+            "period_key",
+            "event_type",
+        ),
+        Index("ix_stage8_budget_events_reservation_key", "reservation_key"),
+        Index("ix_stage8_budget_events_created_at", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    reservation_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    job_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "analysis_jobs.id",
+            ondelete="SET NULL",
+            name="fk_stage8_budget_events_job_id",
+        ),
+        nullable=True,
+    )
+    period_key: Mapped[str] = mapped_column(String(10), nullable=False)
+    resources: Mapped[dict] = mapped_column(JSON, nullable=False)
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

@@ -10,10 +10,11 @@
 3. Проверь конфигурацию без сетевых запросов:
    ```powershell
    .\.venv\Scripts\python.exe main.py migrate
-   .\.venv\Scripts\python.exe -m alembic current      # ожидается 0012 (head)
+   .\.venv\Scripts\python.exe -m alembic current      # ожидается 0013 (head)
    .\.venv\Scripts\python.exe -m alembic check
    .\.venv\Scripts\python.exe main.py ai config
    .\.venv\Scripts\python.exe main.py ai provider     # AI disabled — это нормально
+   .\.venv\Scripts\python.exe main.py stage8 config   # S8_* лимиты; worker выключен
    ```
 4. Для первого сбора нужен реальный YouTube API key в окружении/`.env`. Начни с малых
    лимитов: `python main.py queries list`, отключи лишние профили либо задай
@@ -51,6 +52,13 @@
 7. `python main.py ai top --limit 5` — анализ лучших возможностей и концепции.
 8. `python main.py ai budget` / `python main.py ai usage` — контроль AI-расхода.
 9. `python main.py runs --limit 10` — статусы сбора и расход YouTube-квоты.
+10. Stage 8 (опционально, локально): `python main.py stage8 enqueue <video_id>` →
+    при `S8_WORKER_ENABLED=true` запустить `python main.py stage8 worker` →
+    `python main.py stage8 status` / `stage8 budget --events 20`. Worker не
+    запускается автоматически, не создаёт Telegram-алертов и по умолчанию не
+    делает платных/внешних vision/AI вызовов. Обслуживание thumbnail storage:
+    `python main.py stage8 reconcile-thumbnails` (dry-run), затем при
+    необходимости `--apply`; подробности — [STAGE8.md](STAGE8.md).
 
 Все команды идемпотентны в рамках своих `run_key`/снимков: повторный расчёт с тем же
 `as_of` и неизменными данными переиспользует расчёт; новые данные создают новую историю,
@@ -104,6 +112,8 @@ Downgrade рабочей БД запрещён. Для восстановлен�
 .\.venv\Scripts\python.exe -m alembic check
 .\.venv\Scripts\python.exe main.py runs --limit 5
 .\.venv\Scripts\python.exe main.py ai budget
+.\.venv\Scripts\python.exe main.py stage8 status
+.\.venv\Scripts\python.exe main.py stage8 budget --events 10
 ```
 
 Дополнительно можно проверить SQLite напрямую:
@@ -180,7 +190,8 @@ python -c "import sqlite3; c=sqlite3.connect(r'data/discovery.db'); print(c.exec
 3. Проверить `downgrade` только на временной БД (если применимо).
 4. Только после успешной проверки применить upgrade к рабочей БД.
 5. Не редактировать уже применённые миграции; новые изменения схемы оформлять новой
-   миграцией после `0011`.
+   миграцией после `0013`. Перед миграцией Stage 8 делай backup; `downgrade 0013 → 0012`
+   удаляет только таблицы Budget Guard, `0012 → 0011` — только объекты Stage 8.1.
 
 ## 10. Безопасное завершение работы
 
@@ -190,6 +201,11 @@ python -c "import sqlite3; c=sqlite3.connect(r'data/discovery.db'); print(c.exec
 - Не запускай несколько пишущих CLI-процессов одновременно (SQLite + YouTube quota
   guard не рассчитаны на параллельные writers; AI Budget Guard защищён транзакциями, но
   SQLite всё равно сериализует записи).
-- Перед завершением смены можно выполнить `python main.py runs --limit 5` и
-  `python main.py ai budget`, убедиться в отсутствии неожиданных ошибок и сохранить
-  export/backup результатов, если они нужны.
+- Перед завершением смены можно выполнить `python main.py runs --limit 5`,
+  `python main.py ai budget`, `python main.py stage8 status`, убедиться в отсутствии
+  неожиданных ошибок и сохранить export/backup результатов, если они нужны.
+- Stage 8 worker останавливается Ctrl+C или `request_stop()`: новые задачи не
+  выдаются, текущая задача завершается; при аварийном завершении истёкший lease
+  восстанавливается при следующем claim, а устаревший процесс не может завершить
+  новую попытку или списать бюджет. Не удаляй и не подменяй thumbnail-файлы вручную;
+  используй `stage8 reconcile-thumbnails` и `.quarantine`.

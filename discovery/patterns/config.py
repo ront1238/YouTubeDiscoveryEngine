@@ -40,6 +40,30 @@ class Stage8Config(BaseSettings):
     job_retry_base_seconds: float = Field(default=60.0, ge=0.0, le=86_400.0)
     job_retry_max_seconds: float = Field(default=3600.0, ge=0.0, le=604_800.0)
 
+    # Stage 8.2 worker: disabled for automatic/production startup by default;
+    # the CLI worker command requires S8_WORKER_ENABLED=true explicitly.
+    worker_enabled: bool = False
+    worker_poll_interval_seconds: float = Field(default=1.0, ge=0.05, le=300.0)
+    worker_max_concurrency: int = Field(default=1, ge=1, le=16)
+    worker_heartbeat_seconds: float | None = Field(
+        default=None, gt=0.0, le=3600.0
+    )
+
+    # Stage 8.2 persistent Budget Guard (daily UTC limits, integer units).
+    # Defaults allow only local thumbnail/metadata processing: paid AI/vision
+    # calls and paid cost are zero and therefore denied until explicitly raised.
+    budget_max_tasks_per_day: int = Field(default=1000, ge=0, le=10_000_000)
+    budget_max_image_fetches_per_day: int = Field(default=500, ge=0, le=10_000_000)
+    budget_max_image_decodes_per_day: int = Field(default=1000, ge=0, le=10_000_000)
+    budget_max_vision_calls_per_day: int = Field(default=0, ge=0, le=10_000_000)
+    budget_max_paid_cost_micros_per_day: int = Field(
+        default=0, ge=0, le=10**15
+    )
+    budget_reservation_ttl_seconds: int = Field(default=600, ge=1, le=86_400)
+    # Heavy/GPU/external-vision adapters are not implemented in Stage 8.2 and
+    # stay disabled; deterministic local extractors are the safe fallback.
+    vision_adapter_enabled: bool = False
+
     @field_validator("thumbnail_storage_dir", mode="before")
     @classmethod
     def _normalize_storage_dir(cls, value: object) -> Path:

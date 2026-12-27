@@ -7,6 +7,7 @@ from sqlalchemy import inspect, select, text
 
 from discovery.ai.backup import (
     STAGE6_SCHEMA_VERSIONS,
+    STAGE81_TABLES,
     STAGE8_TABLES,
     create_database_backup,
     verify_stage6_backup,
@@ -115,19 +116,19 @@ def test_migration_0012_upgrade_preserves_0011_data_and_old_metadata_is_null_not
     with Database(url) as db:
         assert get_schema_version(db.engine) == "0011"
         tables_before = set(inspect(db.engine).get_table_names())
-        assert not any(table in tables_before for table in STAGE8_TABLES)
+        assert not any(table in tables_before for table in STAGE81_TABLES)
         columns_before = {col["name"] for col in inspect(db.engine).get_columns("video_metadata_snapshots")}
         assert "description" not in columns_before and "topic_categories" not in columns_before
         backup = create_database_backup(db, backup_path)
         assert backup["schema_version"] == "0011"
         assert verify_stage6_backup(backup_path)["schema_version"] == "0011"
 
-    upgrade_database(url, "head")
+    upgrade_database(url, "0012")
     with Database(url) as db:
         assert get_schema_version(db.engine) == "0012"
         inspector = inspect(db.engine)
         tables = set(inspector.get_table_names())
-        assert set(STAGE8_TABLES) <= tables
+        assert set(STAGE81_TABLES) <= tables
         metadata_columns = {col["name"]: col for col in inspector.get_columns("video_metadata_snapshots")}
         assert "description" in metadata_columns and metadata_columns["description"]["nullable"] is True
         assert "topic_categories" in metadata_columns and metadata_columns["topic_categories"]["nullable"] is True
@@ -158,7 +159,7 @@ def test_migration_0012_upgrade_preserves_0011_data_and_old_metadata_is_null_not
             assert snapshot.topic_categories is None
             assert session.execute(text("SELECT COUNT(*) FROM video_snapshots")).scalar_one() == 1
             assert session.execute(text("SELECT cycles_total FROM monitor_state WHERE id=1")).scalar_one() == 3
-            for table in STAGE8_TABLES:
+            for table in STAGE81_TABLES:
                 assert session.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one() == 0
         with db.engine.connect() as connection:
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
@@ -169,10 +170,10 @@ def test_migration_0012_upgrade_preserves_0011_data_and_old_metadata_is_null_not
         created = create_database_backup(db, head_backup)
         assert created["schema_version"] == "0012"
         assert verify_stage6_backup(head_backup)["schema_version"] == "0012"
-        assert set(STAGE6_SCHEMA_VERSIONS) >= {"0009", "0010", "0011", "0012"}
+        assert set(STAGE6_SCHEMA_VERSIONS) >= {"0009", "0010", "0011", "0012", "0013"}
 
 
-def test_migration_0012_downgrade_reupgrade_preserves_stage17_data_and_removes_only_stage8_objects(
+def test_migration_0012_to_head_downgrade_reupgrade_preserves_stage17_data(
     tmp_path, clock
 ):
     path = tmp_path / "migration_roundtrip.db"
@@ -268,7 +269,7 @@ def test_migration_0012_downgrade_reupgrade_preserves_stage17_data_and_removes_o
     downgrade_database(url, "0011")
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0012"
+        assert get_schema_version(db.engine) == "0013"
         tables = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= tables
         with db.session() as session:
@@ -292,12 +293,12 @@ def test_migration_0012_downgrade_reupgrade_preserves_stage17_data_and_removes_o
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
 
 
-def test_head_revision_is_0012(tmp_path):
-    assert get_head_revision() == "0012"
-    url = sqlite_url(tmp_path / "clean_0012.db")
+def test_head_revision_is_0013(tmp_path):
+    assert get_head_revision() == "0013"
+    url = sqlite_url(tmp_path / "clean_0013.db")
     upgrade_database(url)
     upgrade_database(url)
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0012"
+        assert get_schema_version(db.engine) == "0013"
         names = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= names

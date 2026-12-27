@@ -1,15 +1,20 @@
-# YouTube Discovery Engine — этапы 1–7 + Stage 8.1 (Data Foundation)
+# YouTube Discovery Engine — этапы 1–7 + Stage 8.1–8.2
 
 Локальное Python-приложение для сбора публичных данных YouTube через YouTube Data API v3,
 накопления истории статистики в SQLite, расчёта динамики роста видео, обнаружения
 формирующихся тематических трендов, оценки перспективности входа в контентные
 направления, AI Analyst анализа и непрерывного локального мониторинга с Telegram-алертами.
 
-Текущее состояние: Stages 1–7 и Stage 8.1 (Data Foundation) реализованы. Схема БД —
-Alembic `0012` (head). Stage 8.1 добавляет только фундамент данных для будущего Viral
-Pattern Intelligence: исторические description/topicCategories, локальное
-content-addressed хранилище превью, версионируемые признаки и очередь analysis jobs.
-Алгоритмы распознавания, worker-процессы и новые уведомления в 8.1 не подключены.
+Текущее состояние: Stages 1–7, Stage 8.1 (Data Foundation) и Stage 8.2
+(Feature Extraction, Background Worker, Budget Guard) реализованы. Схема БД —
+Alembic `0013` (head). Stage 8 добавляет фундамент для будущего Viral Pattern
+Intelligence: исторические description/topicCategories, локальное
+content-addressed хранилище превью, версионируемые фактические признаки,
+очередь analysis jobs, durable worker и persistent Budget Guard. Система пока **не
+обнаруживает вирусные паттерны**: OCR, embeddings, тяжёлые vision-модели,
+кластеризация, гипотезы и аналитические интерпретации не реализованы (Stage 8.3+).
+Worker не запускается автоматически (`S8_WORKER_ENABLED=false`), не подключён к
+`MonitorRuntime` и не создаёт Telegram-уведомлений.
 AI Analyst
 работает детерминированно без AI-ключей и может быть дополнительно подключён к
 OpenAI-compatible или локальному провайдеру через явную конфигурацию окружения. AI
@@ -247,7 +252,7 @@ monitor` запускает непрерывный локальный монит
   сообщения и YouTube-квота в тестах не расходуются. Подробная инструкция по созданию
   бота, Chat ID, настройкам и эксплуатации — в [docs/MONITORING.md](docs/MONITORING.md).
 
-### Stage 8.1 — Data Foundation
+### Stage 8.1–8.2 — Data Foundation, Feature Extraction, Worker & Budget Guard
 
 - **Исторические метаданные:** `video_metadata_snapshots` хранит nullable `description`
   и `topic_categories`; новые версии создаются только при фактическом изменении.
@@ -274,14 +279,53 @@ monitor` запускает непрерывный локальный монит
   `thumbnail_observation_id` и временная согласованность с первым наблюдением; признаки
   с неизвестным временем источника хранятся, но помечаются
   `strict_as_of_eligible=False` и исключаются из `as_of`-выборок. Алгоритмы
-  OCR/pHash/embeddings/категорий/описаний в 8.1 не реализованы.
+  OCR/embeddings/визуальных классификаторов/гипотез не реализованы.
+  `FeatureStore` идемпотентен, версионируем и хранит provenance/result_hash;
+  `input_as_of` для thumbnail-признака ограничен первым наблюдением asset для
+  конкретного видео.
 - **Analysis jobs:** `analysis_jobs` — durable очередь с dedupe key, приоритетом,
   попытками, `next_attempt_at`, lease владельцем/сроком и fencing token
   `lease_token`. Каждый `claim()` выдаёт новый токен; `renew_lease/complete/fail`
-  требуют его, поэтому даже тот же `worker_id` не может изменить новую попытку старым
-  выполнением. `AnalysisJobStore` использует `BEGIN IMMEDIATE`; worker-процесс и
-  интеграция с `MonitorRuntime` в 8.1 не подключены.
-- Подробности и ограничения: [docs/STAGE8.md](docs/STAGE8.md). Миграция — `0012`.
+  требуют его, проверка входит и в SQL `WHERE`, поэтому даже тот же `worker_id`
+  не может изменить новую попытку старым выполнением. `AnalysisJobStore`
+  использует `BEGIN IMMEDIATE`.
+- **Feature Extraction (8.2):** только детерминированные локальные фактические
+  признаки: `image_perceptual_hash` (dHash 8×8), `image_color_stats`
+  (RGB/luma/HSV статистики), `metadata_text_stats` (фактические счётчики текста/
+  метаданных). Перед извлечением проверяются файл/SHA-256/полная декодируемость
+  изображения; отсутствие источника даёт явный `skipped_missing_source`, а не
+  выдуманные признаки. В `provenance` есть версии, параметры, `pillow_version`,
+  id observation/snapshot и `feature_class="factual"`,
+  `interpretation=None`. Тяжёлый/внешний vision-адаптер выключен по умолчанию
+  (`DisabledVisionAdapter`), платные вызовы запрещены.
+- **Background Worker (8.2):** `Stage8Worker` с claim/lease, heartbeat (продлевает
+  lease задачи и TTL резерва бюджета), retries с backoff, recovery истёкших
+  lease, ограниченным параллелизмом (1–16), приоритетами, graceful stop без
+  потери целостности, классификацией ошибок и защитой от бесконечных циклов
+  (`max_attempts`). Встроенные задачи: `thumbnail_fetch`,
+  `extract_thumbnail_features`, `extract_metadata_features`. Устаревший worker
+  не может списать бюджет или завершить новую попытку. Worker не блокирует
+  `MonitorRuntime`, не стартует автоматически и запускается только явной
+  CLI-командой при `S8_WORKER_ENABLED=true`.
+- **Budget Guard (8.2):** persistent таблицы `stage8_budget_reservations` и
+  `stage8_budget_events`; атомарные `reserve/commit/release/renew/consume`,
+  истечение резервов, идемпотентность, защита от повторного списания,
+  конкурентная безопасность (`BEGIN IMMEDIATE`) и журнал решений (включая
+  `denied`). Раздельно ведутся `consumed`, `active_reserved`,
+  `expired_reserved`, `available = limit - consumed - active_reserved`.
+  Лимиты по умолчанию: `tasks=1000`, `image_fetches=500`, `image_decodes=1000`,
+  `vision_calls=0`, `paid_cost_micros=0` (дневной UTC-период); все настраиваются
+  через `S8_BUDGET_MAX_*_PER_DAY`.
+- **Интеграция:** `Stage8Scheduler` ставит задачи по уже собранным Collector
+  `url_observed`/metadata snapshots; `thumbnail_fetch` после успешной загрузки
+  сам ставит `extract_thumbnail_features`; проверена цепочка
+  `Collector → Thumbnail Storage → Feature Extraction → Analysis Jobs → Worker
+  → Feature Storage → Budget Guard` на синтетических данных без реальных
+  YouTube/AI/Telegram запросов. Collector по-прежнему не скачивает изображения и
+  не делает дополнительных API-вызовов.
+- Подробности, конфигурация `S8_*`, запуск/остановка, обслуживание thumbnail
+  storage и восстановление после отказов: [docs/STAGE8.md](docs/STAGE8.md).
+  Миграции — `0012` и `0013`.
 
 ## Установка (Windows PowerShell)
 
@@ -305,7 +349,7 @@ Settings, requests, Pillow 13.0.0, tzdata).
 CLI автоматически применяет миграции перед выполнением команды.
 
 ```powershell
-python main.py migrate                  # миграции; текущая ревизия 0012
+python main.py migrate                  # миграции; текущая ревизия 0013
 python main.py queries list             # поисковые профили
 python main.py discover                 # сбор новых видео и каналов
 python main.py refresh                  # известные каналы + видео
@@ -334,6 +378,16 @@ python main.py ai budget                # фактический расход/р
 python main.py ai usage                 # ledger вызовов LLM
 python main.py ai export --analysis-id 1 --format markdown --output reports/analysis_1.md
 python main.py ai backup --kind database --output data/backups/manual.sqlite
+
+# Stage 8 (локально; worker выключен по умолчанию и не создаёт Telegram-алертов)
+python main.py stage8 config            # безопасная конфигурация S8_* без БД/сети
+python main.py stage8 enqueue VIDEO_ID --variant maxres
+python main.py stage8 status            # очередь analysis_jobs + бюджет
+python main.py stage8 budget --events 20
+python main.py stage8 reconcile-thumbnails          # dry-run отчёт
+$env:S8_WORKER_ENABLED = "true"
+python main.py stage8 worker --once     # одна задача; без флага CLI откажет
+python main.py stage8 worker --max-jobs 100
 ```
 
 Для команд `ai trend/opportunity/top` можно передавать `--as-of ISO8601`, `--regenerate`,
@@ -1249,7 +1303,7 @@ Run #12 [discover] status=partial, errors=1
 
 ## База данных
 
-SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0012` (`alembic_version`).
+SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0013` (`alembic_version`).
 
 | Таблица | Назначение |
 |---|---|
@@ -1283,6 +1337,12 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0012` (`alembic_ve
 | `monitor_alerts` | Stage 7: история и очередь доставок алертов по event/chat (pending/sent, attempts, backoff, ошибки) |
 | `monitor_alert_state` | Stage 7: дедупликация по `alert_key` (последний sent, metrics, cooldown, total_sent) |
 | `telegram_updates` | Stage 7: обработанные `update_id` Telegram (защита от повторного исполнения команд) |
+| `thumbnail_assets` | Stage 8.1: метаданные content-addressed thumbnail-файлов (SHA-256, путь, размер, MIME, размеры) |
+| `video_thumbnail_observations` | Stage 8.1: неизменяемая история URL/content наблюдений превью (`url_observed`, `available`, `not_modified`, ошибки) |
+| `video_feature_records` | Stage 8.1–8.2: версионируемые признаки с provenance, `input_as_of`, `strict_as_of_eligible`, `result_hash` |
+| `analysis_jobs` | Stage 8.1: durable очередь задач с dedupe, приоритетом, lease и fencing token `lease_token` |
+| `stage8_budget_reservations` | Stage 8.2: резервы и фактическое потребление Budget Guard (active/committed/released/expired) |
+| `stage8_budget_events` | Stage 8.2: append-only журнал решений Budget Guard (reserved/denied/committed/released/expired/renewed/consumed) |
 | `alembic_version` | Версия схемы |
 
 Сырые snapshots и расчётные таблицы разделены: analytics только читает snapshots и
@@ -1331,10 +1391,15 @@ SQLite + SQLAlchemy 2.x. Версия схемы — Alembic `0012` (`alembic_ve
   новые таблицы `thumbnail_assets`, `video_thumbnail_observations`,
   `video_feature_records`, `analysis_jobs`. `downgrade 0012 → 0011` удаляет только
   объекты Stage 8.1 и сохраняет данные Stage 1–7. Миграции `0001–0011` не изменялись.
+- `0013` — Stage 8.2 Budget Guard: таблицы `stage8_budget_reservations` и
+  `stage8_budget_events` с CHECK-ограничениями и индексами. `downgrade 0013 → 0012`
+  удаляет только объекты Stage 8.2, сохраняя Stage 1–7 и Stage 8.1. Миграции
+  `0001–0012` не изменялись; backup-файлы схем `0009–0013` проверяются
+  `verify_stage6_backup`.
 
 ```powershell
 .\.venv\Scripts\python.exe -m alembic upgrade head
-.\.venv\Scripts\python.exe -m alembic current      # 0012 (head)
+.\.venv\Scripts\python.exe -m alembic current      # 0013 (head)
 .\.venv\Scripts\python.exe -m alembic check
 ```
 
@@ -1346,8 +1411,9 @@ constraints ledger; ниже `0009` — таблицы AI Analyst; ниже `000
 таблицы Opportunity Engine; ниже `0006` удаляет таблицы трендов и колонку
 `video_metadata_snapshots.tags`; ниже `0005` — историю метаданных видео и поля
 `video_metrics`; ниже `0004` — таблицы аналитики; ниже `0003` — поля/таблицы Stage 2;
-ниже `0002` — историю каналов и `collection_runs`. `downgrade` ниже `0012` удаляет
-объекты Stage 8.1 (миниатюры, признаки, очередь задач) и новые поля metadata snapshots;
+ниже `0002` — историю каналов и `collection_runs`. `downgrade` ниже `0013` удаляет
+объекты Stage 8.2 Budget Guard; ниже `0012` удаляет объекты Stage 8.1 (миниатюры,
+признаки, очередь задач) и новые поля metadata snapshots;
 ниже `0011` удаляет таблицы мониторинга (история алертов/состояние мониторинга), ниже `0010` удаляет CHECK
 constraints ledger; ниже `0009` — таблицы AI Analyst; ниже `0008` удаляет историю
 метаданных каналов и колонку `channel_metadata_snapshot_ids`; ниже `0007` удаляет
@@ -1662,14 +1728,28 @@ discovery/
     store.py                    состояние, циклы, история/очередь алертов, dedupe state, Telegram updates
     lock.py                     межпроцессный lock-файл (Windows msvcrt / POSIX fcntl)
     runtime.py                  MonitorRuntime: /start /stop, цикл Collector→Analytics→Trends→Opportunities→Alerts
+  patterns/
+    config.py                   Stage8Config: storage/queue/worker/budget/vision limits (S8_*)
+    features.py                 FeatureStore: версионируемые неизменяемые признаки, as_of
+    jobs.py                     AnalysisJobStore: очередь, claim/lease, fencing token, retry/recovery
+    budget.py                   BudgetGuard: атомарные резервы/расходы/истечение и журнал
+    extractors.py               детерминированные фактические image/metadata признаки
+    handlers.py                 thumbnail_fetch / extract_* job handlers
+    worker.py                   Stage8Worker: heartbeat, ограниченный параллелизм, graceful stop
+    pipeline.py                 Stage8Scheduler: Collector-данные → analysis_jobs
+    adapters.py                 отключённый по умолчанию тяжёлый vision adapter boundary
+  vision/
+    images.py                   Pillow validation/декодирование, лимиты и bomb protection
+    thumbnails.py               allowlist URL, bounded fetcher, content-addressed storage, reconcile
   database/                     ORM, Repository, сессии, миграции
 alembic/versions/               0001 legacy, 0002 normalized, 0003 collector, 0004 analytics,
                                 0005 metadata history, 0006 trend discovery,
                                 0007 opportunity engine, 0008 channel metadata history,
                                 0009 AI Analyst foundation, 0010 AI ledger CHECK constraints,
                                 0011 local monitoring + Telegram,
-                                0012 Stage 8.1 data foundation (thumbnails/features/jobs)
-docs/STAGE8.md                  Stage 8.1: thumbnails, feature storage, analysis jobs, limits
+                                0012 Stage 8.1 data foundation (thumbnails/features/jobs),
+                                0013 Stage 8.2 Budget Guard (reservations/events)
+docs/STAGE8.md                  Stage 8.1–8.2: foundation, extraction, worker, budget, limits, recovery
 docs/OPERATIONS.md               безопасный первый запуск, эксплуатация, backup/restore, диагностика
 docs/MONITORING.md               BotFather, Chat ID, .env, команды, алерты, перезапуск и ограничения
 tests/                          pytest + mock API + end-to-end/audit/regression fixtures
@@ -1683,6 +1763,10 @@ logs/                           зарезервировано
   `python main.py monitor`).
 - Content Intelligence (реальные транскрипты/файлы/лицензированные материалы) и
   мультимодальный AI.
+- Stage 8.3+ Viral Pattern Intelligence: OCR/embeddings/визуальные признаки,
+  сравнение успешных видео с контрпримерами, поиск общих механик и обоснованные
+  гипотезы. Текущий Stage 8.1–8.2 только собирает фактические признаки и
+  инфраструктуру; Detection вирусных паттернов ещё не реализовано.
 - Автоматические прогнозы дохода/RPM/просмотров сознательно не реализованы.
 
 Реальные запросы к YouTube API и AI API, а также реальные Telegram-сообщения при

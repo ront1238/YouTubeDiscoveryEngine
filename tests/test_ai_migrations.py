@@ -150,7 +150,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0012"
+        assert get_schema_version(db.engine) == "0013"
         assert _stage15_schema(db) == schema_before
         assert _stage15_counts(db) == counts_before
         inspector = inspect(db.engine)
@@ -212,7 +212,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
         assert call_id > 0
         backup = create_stage6_backup(db, backup_path, clock=clock)
         assert backup["integrity_check"] == "ok"
-        assert backup["schema_version"] == "0012"
+        assert backup["schema_version"] == "0013"
         assert backup["table_counts"] == {
             "ai_runs": 1,
             "ai_analyses": 1,
@@ -222,7 +222,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
         }
         verified = verify_stage6_backup(backup_path)
         assert verified["table_counts"] == backup["table_counts"]
-        assert verified["schema_version"] == "0012"
+        assert verified["schema_version"] == "0013"
     finally:
         db.dispose()
 
@@ -249,7 +249,7 @@ def test_migration_0009_upgrade_downgrade_reupgrade_and_backup(tmp_path):
     upgrade_database(url, "head")
     db = Database(url)
     try:
-        assert get_schema_version(db.engine) == "0012"
+        assert get_schema_version(db.engine) == "0013"
         assert _stage15_schema(db) == schema_before
         assert _stage15_counts(db) == counts_before
         tables = set(inspect(db.engine).get_table_names())

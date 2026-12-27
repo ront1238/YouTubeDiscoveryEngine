@@ -144,7 +144,7 @@ Analytics, Trends, Opportunities и AI Provider. Прокси не записы�
 
 ## 4. Запуск
 
-Перед запуском убедись, что применена миграция `0012` (CLI `monitor` делает
+Перед запуском убедись, что применена миграция `0013` (CLI `monitor` делает
 идемпотентный `upgrade head` автоматически):
 
 ```powershell
@@ -315,7 +315,7 @@ Opportunities и алерты по уже собранным данным про
 | Нет алертов | проверить `/status`, `/stats`, `monitor_cycles`, пороги `ALERT_*`; видео с высокими просмотрами без `rapid_growth` не считается вирусным |
 | YouTube quota warning | дождаться Pacific midnight или уменьшить `MAX_*`/`REFRESH_*`/число профилей; offline-этапы работают |
 | Ошибки Telegram в `/status` | посмотреть `last_telegram_error` в `monitor_state` и `monitor_cycles`; pending доставки повторятся автоматически |
-| `no such table` | выполнить `python main.py migrate`, `alembic current` (ожидается `0012`) |
+| `no such table` | выполнить `python main.py migrate`, `alembic current` (ожидается `0013`) |
 | Нужно проверить состояние БД | `python main.py runs`, `python main.py ai backup --kind database --output ...`, см. `docs/OPERATIONS.md` |
 
 Перед первым реальным запуском убедись, что ключи валидны и не опубликованы. В

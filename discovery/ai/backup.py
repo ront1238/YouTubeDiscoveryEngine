@@ -33,15 +33,20 @@ STAGE7_TABLES: tuple[str, ...] = (
     "monitor_alert_state",
     "telegram_updates",
 )
-STAGE8_TABLES: tuple[str, ...] = (
+STAGE81_TABLES: tuple[str, ...] = (
     "thumbnail_assets",
     "video_thumbnail_observations",
     "video_feature_records",
     "analysis_jobs",
 )
+STAGE82_TABLES: tuple[str, ...] = (
+    "stage8_budget_reservations",
+    "stage8_budget_events",
+)
+STAGE8_TABLES: tuple[str, ...] = STAGE81_TABLES + STAGE82_TABLES
 _STAGE8_METADATA_COLUMNS = ("description", "topic_categories")
-STAGE8_SCHEMA_VERSION = "0012"
-STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011", "0012"})
+STAGE8_SCHEMA_VERSION = "0013"
+STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011", "0012", "0013"})
 
 _CHECK_NAME_RE = re.compile(
     r"CONSTRAINT\s+[\"`\[]?(?P<name>[A-Za-z0-9_]+)[\"`\]]?\s+CHECK\b",
@@ -119,13 +124,18 @@ def _expected_table_schema(table: Table) -> dict[str, object]:
 
 
 def _expected_schema(
-    *, include_stage7: bool = True, include_stage8: bool = True
+    *,
+    include_stage7: bool = True,
+    include_stage8: bool = True,
+    include_stage82: bool = True,
 ) -> dict[str, dict[str, object]]:
     excluded = set()
     if not include_stage7:
         excluded.update(STAGE7_TABLES)
     if not include_stage8:
         excluded.update(STAGE8_TABLES)
+    elif not include_stage82:
+        excluded.update(STAGE82_TABLES)
     schema: dict[str, dict[str, object]] = {}
     for table in Base.metadata.sorted_tables:
         if table.name in excluded:
@@ -323,9 +333,16 @@ def _validate_schema(
 ) -> str | None:
     legacy_schema = expected_schema_version in {"0009", "0010"}
     include_stage8 = expected_schema_version not in {"0009", "0010", "0011"}
+    include_stage82 = expected_schema_version not in {
+        "0009",
+        "0010",
+        "0011",
+        "0012",
+    }
     expected = _expected_schema(
         include_stage7=not legacy_schema,
         include_stage8=include_stage8,
+        include_stage82=include_stage82,
     )
     if stage6_only:
         required_stage6 = list(STAGE6_TABLES)
