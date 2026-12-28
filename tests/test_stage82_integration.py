@@ -28,6 +28,7 @@ from discovery.patterns.extractors import (
 )
 from discovery.patterns.features import FeatureStore
 from discovery.patterns.handlers import (
+    JOB_EXTRACT_METADATA_FEATURES,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
     JOB_THUMBNAIL_FETCH,
     build_default_handlers,
@@ -96,8 +97,11 @@ def _build_worker(
 
 
 def test_collector_to_worker_pipeline_end_to_end_historical_and_no_telegram(
-    database, repository, clock, tmp_path
+    monkeypatch, database, repository, clock, tmp_path
 ):
+    # Keep the WIP auto-enqueue behavior deterministic regardless of local .env.
+    monkeypatch.setenv("S8_AUTO_ENQUEUE_ENABLED", "true")
+    monkeypatch.setenv("S8_THUMBNAIL_STORAGE_DIR", str(tmp_path / "thumbs"))
     clock.set(T0)
     seed_collector_query(repository)
     video_id = UTC_VIDEO_ID
@@ -133,9 +137,22 @@ def test_collector_to_worker_pipeline_end_to_end_historical_and_no_telegram(
     config = stage8_config(tmp_path)
     job_store = AnalysisJobStore(database, clock=clock)
     scheduler = Stage8Scheduler(database, config, job_store=job_store, clock=clock)
-    first_enqueue = scheduler.enqueue_for_video(video_id, variants=("maxres",))
-    assert first_enqueue["thumbnail_jobs"][0]["created"] is True
-    assert first_enqueue["metadata_job"]["created"] is True
+    auto_jobs = job_store.list_jobs()
+    assert len(auto_jobs) == 2
+    assert {job["job_type"] for job in auto_jobs} == {
+        JOB_THUMBNAIL_FETCH,
+        JOB_EXTRACT_METADATA_FEATURES,
+    }
+    assert all(job["status"] == "pending" for job in auto_jobs)
+    assert {job["payload"]["video_id"] for job in auto_jobs} == {video_id}
+    assert job_store.status_counts()["pending"] == 2
+
+    # Repeated enqueue resolves against the Collector auto-enqueued jobs.
+    idempotent_enqueue = scheduler.enqueue_for_video(
+        video_id, variants=("maxres",)
+    )
+    assert idempotent_enqueue["thumbnail_jobs"][0]["created"] is False
+    assert idempotent_enqueue["metadata_job"]["created"] is False
     duplicate_enqueue = scheduler.enqueue_for_video(video_id, variants=("maxres",))
     assert duplicate_enqueue["thumbnail_jobs"][0]["created"] is False
     assert duplicate_enqueue["metadata_job"]["created"] is False
@@ -238,6 +255,55 @@ def test_collector_to_worker_pipeline_end_to_end_historical_and_no_telegram(
     assert event_types.count("reserved") == 3
     assert event_types.count("committed") == 3
     assert "denied" not in event_types
+
+
+def test_collector_auto_enqueues_stage8_jobs_idempotently(
+    monkeypatch, database, repository, clock, tmp_path
+):
+    monkeypatch.setenv("S8_AUTO_ENQUEUE_ENABLED", "true")
+    monkeypatch.setenv("S8_THUMBNAIL_STORAGE_DIR", str(tmp_path / "thumbs"))
+    clock.set(T0)
+    seed_collector_query(repository)
+    video_id = UTC_VIDEO_ID
+    payload = collector_video_payload(
+        video_id,
+        "channel00001",
+        title="Auto enqueue title",
+        description="Auto enqueue description",
+        topic_categories=("https://en.wikipedia.org/wiki/Technology",),
+        thumbnails=sample_thumbnails(video_id),
+    )
+    collected = Collector(
+        fake_collector(payload), repository, make_settings()
+    ).discover()
+    assert collected["status"] == "completed"
+    assert collected["errors"] == []
+
+    job_store = AnalysisJobStore(database, clock=clock)
+    jobs = job_store.list_jobs()
+    assert len(jobs) == 2
+    assert {job["job_type"] for job in jobs} == {
+        JOB_THUMBNAIL_FETCH,
+        JOB_EXTRACT_METADATA_FEATURES,
+    }
+    assert all(job["status"] == "pending" for job in jobs)
+    assert {job["payload"]["video_id"] for job in jobs} == {video_id}
+    assert job_store.status_counts()["pending"] == 2
+
+    # Auto-enqueue is bookkeeping only: no worker ran and no budget was spent.
+    config = stage8_config(tmp_path)
+    budget = BudgetGuard(database, config, clock=clock)
+    assert budget.list_reservations() == []
+    assert budget.list_events() == []
+
+    # Explicit enqueue is idempotent against the auto-created jobs.
+    scheduler = Stage8Scheduler(database, config, job_store=job_store, clock=clock)
+    repeated = scheduler.enqueue_for_video(video_id, variants=("maxres",))
+    assert repeated["thumbnail_jobs"][0]["created"] is False
+    assert repeated["metadata_job"]["created"] is False
+    after = job_store.list_jobs()
+    assert [job["id"] for job in after] == [job["id"] for job in jobs]
+    assert job_store.status_counts()["pending"] == 2
 
 
 def test_missing_url_image_and_missing_source_are_handled_without_fake_features(

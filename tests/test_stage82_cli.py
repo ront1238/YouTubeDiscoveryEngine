@@ -5,7 +5,11 @@ from datetime import datetime, timezone
 
 import main as main_module
 from discovery.database import Database
-from discovery.database.migrations import get_schema_version, upgrade_database
+from discovery.database.migrations import (
+    get_head_revision,
+    get_schema_version,
+    upgrade_database,
+)
 from discovery.database import Repository
 from discovery.patterns.jobs import AnalysisJobStore
 from tests.conftest import MutableClock, sqlite_url
@@ -56,7 +60,7 @@ def test_stage8_worker_requires_explicit_enable_flag_and_does_not_touch_db(
     captured = capsys.readouterr()
     assert captured.out.strip() == "null"
     with Database(sqlite_url(tmp_path / "stage8_cli.db")) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
 
 
 def test_stage8_status_enqueue_budget_and_reconcile_cli(monkeypatch, tmp_path, capsys):

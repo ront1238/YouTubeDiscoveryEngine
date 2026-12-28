@@ -184,7 +184,7 @@ def test_migration_0013_upgrade_preserves_0012_data_downgrade_and_reupgrade(tmp_
 
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
         tables = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= tables
         with db.session() as session:
@@ -221,11 +221,11 @@ def test_migration_0013_upgrade_preserves_0012_data_downgrade_and_reupgrade(tmp_
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
             assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
 
-        backup_0013 = create_database_backup(db, tmp_path / "backups" / "head_0013.sqlite")
-        assert backup_0013["schema_version"] == "0013"
-        assert verify_stage6_backup(tmp_path / "backups" / "head_0013.sqlite")[
+        backup_0014 = create_database_backup(db, tmp_path / "backups" / "head_0014.sqlite")
+        assert backup_0014["schema_version"] == "0014"
+        assert verify_stage6_backup(tmp_path / "backups" / "head_0014.sqlite")[
             "schema_version"
-        ] == "0013"
+        ] == "0014"
         # 0012 backups remain verifiable with the newer ORM/metadata.
         assert verify_stage6_backup(tmp_path / "backups" / "pre_0013.sqlite")[
             "schema_version"
@@ -252,13 +252,13 @@ def test_migration_0013_upgrade_preserves_0012_data_downgrade_and_reupgrade(tmp_
         with db.engine.connect() as connection:
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     # The backup including budget rows is still valid after downgrade.
-    assert verify_stage6_backup(tmp_path / "backups" / "head_0013.sqlite")[
+    assert verify_stage6_backup(tmp_path / "backups" / "head_0014.sqlite")[
         "schema_version"
-    ] == "0013"
+    ] == "0014"
 
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
         tables = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= tables
         # Budget tables were recreated empty; Stage 8.1 data is intact.
@@ -277,9 +277,9 @@ def test_migration_0013_downgrade_from_fresh_head_is_clean(tmp_path):
     path = tmp_path / "fresh_0013.db"
     url = sqlite_url(path)
     upgrade_database(url)
-    assert get_head_revision() == "0013"
+    assert get_head_revision() == "0014"
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
         tables = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= tables
         with db.engine.connect() as connection:
@@ -294,6 +294,6 @@ def test_migration_0013_downgrade_from_fresh_head_is_clean(tmp_path):
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
         assert set(STAGE8_TABLES) <= set(inspect(db.engine).get_table_names())
-    assert "0013" in STAGE6_SCHEMA_VERSIONS
+    assert {"0013", "0014"} <= STAGE6_SCHEMA_VERSIONS

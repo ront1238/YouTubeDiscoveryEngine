@@ -269,7 +269,7 @@ def test_migration_0012_to_head_downgrade_reupgrade_preserves_stage17_data(
     downgrade_database(url, "0011")
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
         tables = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= tables
         with db.session() as session:
@@ -293,12 +293,12 @@ def test_migration_0012_to_head_downgrade_reupgrade_preserves_stage17_data(
             assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
 
 
-def test_head_revision_is_0013(tmp_path):
-    assert get_head_revision() == "0013"
-    url = sqlite_url(tmp_path / "clean_0013.db")
+def test_head_revision_is_0014(tmp_path):
+    assert get_head_revision() == "0014"
+    url = sqlite_url(tmp_path / "clean_0014.db")
     upgrade_database(url)
     upgrade_database(url)
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == get_head_revision() == "0014"
         names = set(inspect(db.engine).get_table_names())
         assert set(STAGE8_TABLES) <= names

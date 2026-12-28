@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from discovery.patterns import AnalysisJobStore, BudgetGuard, Stage8Worker
-from discovery.patterns.jobs import JobLeaseError
+from discovery.patterns.budget import BudgetConflictError
+from discovery.patterns.jobs import JobLeaseError, JobStateError
 from tests.conftest import MutableClock
 from tests.stage81_helpers import stage8_config
 
@@ -618,19 +619,22 @@ def test_repeated_commit_for_same_job_does_not_increase_consumed(
     budget = BudgetGuard(database, config, clock=clock)
     job = store.enqueue(job_type="test_job", dedupe_key="logical-job-commit")["job"]
     job_id = int(job["id"])
-    first_key = _reservation_key(job_id, "token-a")
-    second_key = _reservation_key(job_id, "token-b")
+    claimed = store.claim("worker-a", now=T0, lease_seconds=10)
+    assert claimed is not None
+    token = str(claimed["lease_token"])
+    first_key = _reservation_key(job_id, token)
+    second_key = f"job:{job_id}:{token}:second"
     budget.reserve(
         first_key,
         {"tasks": 1},
         job_id=job_id,
-        lease_token="token-a",
+        lease_token=token,
         ttl_seconds=600,
         now=T0,
     )
-    first = budget.commit(first_key, lease_token="token-a", now=T0)
+    first = budget.commit(first_key, lease_token=token, now=T0)
     assert first["created"] is True
-    repeated = budget.commit(first_key, lease_token="token-a", now=T0)
+    repeated = budget.commit(first_key, lease_token=token, now=T0)
     assert repeated["created"] is False
     assert budget.status()["consumed"]["tasks"] == 1
 
@@ -638,11 +642,11 @@ def test_repeated_commit_for_same_job_does_not_increase_consumed(
         second_key,
         {"tasks": 1},
         job_id=job_id,
-        lease_token="token-b",
+        lease_token=token,
         ttl_seconds=600,
         now=T0,
     )
-    second = budget.commit(second_key, lease_token="token-b", now=T0)
+    second = budget.commit(second_key, lease_token=token, now=T0)
     assert second["created"] is False
     assert second["reservation"]["reservation_key"] == first_key
     second_row = budget.get_reservation(second_key)
@@ -665,3 +669,299 @@ def test_repeated_commit_for_same_job_does_not_increase_consumed(
         "released",
     ]
     assert events[-1]["details"]["committed_reservation_key"] == first_key
+
+
+# D1: public commit for a job-bound reservation must verify the live job lease.
+def test_public_commit_requires_live_job_lease(database, clock, tmp_path):
+    clock.set(T0)
+    config = _config(tmp_path, budget_max_tasks_per_day=10)
+    store = _store(database, clock)
+    budget = BudgetGuard(database, config, clock=clock)
+    stale_job = store.enqueue(job_type="test_job", dedupe_key="stale-commit")["job"]
+    stale_id = int(stale_job["id"])
+    old_claim = store.claim("old-worker", now=T0, lease_seconds=10)
+    assert old_claim is not None
+    old_token = str(old_claim["lease_token"])
+    stale_key = _reservation_key(stale_id, old_token)
+    budget.reserve(
+        stale_key,
+        {"tasks": 1},
+        job_id=stale_id,
+        lease_token=old_token,
+        ttl_seconds=600,
+        now=T0,
+    )
+    clock.advance(seconds=20)
+    with pytest.raises(BudgetConflictError, match="lease"):
+        budget.commit(stale_key, lease_token=old_token, now=clock.current)
+    stale_status = budget.status(now=clock.current)
+    assert stale_status["consumed"]["tasks"] == 0
+    assert stale_status["active_reserved"]["tasks"] == 1
+    assert budget.get_reservation(stale_key)["status"] == "active"
+    assert [event["event_type"] for event in budget.list_events()] == ["reserved"]
+
+    live_job = store.enqueue(
+        job_type="test_job", dedupe_key="live-commit", priority=10
+    )["job"]
+    live_id = int(live_job["id"])
+    live_claim = store.claim("live-worker", now=clock.current, lease_seconds=10)
+    assert live_claim is not None
+    assert int(live_claim["id"]) == live_id
+    live_token = str(live_claim["lease_token"])
+    wrong_token = "wrong-token"
+    wrong_key = _reservation_key(live_id, wrong_token)
+    budget.reserve(
+        wrong_key,
+        {"tasks": 1},
+        job_id=live_id,
+        lease_token=wrong_token,
+        ttl_seconds=600,
+        now=clock.current,
+    )
+    with pytest.raises(BudgetConflictError, match="lease token"):
+        budget.commit(wrong_key, lease_token=wrong_token, now=clock.current)
+    assert budget.get_reservation(wrong_key)["status"] == "active"
+    assert budget.status(now=clock.current)["consumed"]["tasks"] == 0
+
+    live_key = _reservation_key(live_id, live_token)
+    budget.reserve(
+        live_key,
+        {"tasks": 1},
+        job_id=live_id,
+        lease_token=live_token,
+        ttl_seconds=600,
+        now=clock.current,
+    )
+    committed = budget.commit(live_key, lease_token=live_token, now=clock.current)
+    assert committed["created"] is True
+    assert committed["reservation"]["status"] == "committed"
+    assert budget.status(now=clock.current)["consumed"]["tasks"] == 1
+
+    pending_job = store.enqueue(
+        job_type="test_job", dedupe_key="pending-commit", priority=1
+    )["job"]
+    pending_id = int(pending_job["id"])
+    pending_key = _reservation_key(pending_id, "pending-token")
+    budget.reserve(
+        pending_key,
+        {"tasks": 1},
+        job_id=pending_id,
+        lease_token="pending-token",
+        ttl_seconds=600,
+        now=clock.current,
+    )
+    with pytest.raises(BudgetConflictError, match="not leased"):
+        budget.commit(
+            pending_key, lease_token="pending-token", now=clock.current
+        )
+    assert budget.get_reservation(pending_key)["status"] == "active"
+    assert budget.status(now=clock.current)["consumed"]["tasks"] == 1
+
+
+# D1: concurrent public commit attempts for the same live job reservation.
+def test_concurrent_public_commit_charges_once(database, clock, tmp_path):
+    clock.set(T0)
+    config = _config(tmp_path, budget_max_tasks_per_day=10)
+    store = _store(database, clock)
+    budget = BudgetGuard(database, config, clock=clock)
+    job = store.enqueue(job_type="test_job", dedupe_key="concurrent-commit")["job"]
+    job_id = int(job["id"])
+    claimed = store.claim("worker-a", now=T0, lease_seconds=10)
+    assert claimed is not None
+    token = str(claimed["lease_token"])
+    key = _reservation_key(job_id, token)
+    budget.reserve(
+        key,
+        {"tasks": 1},
+        job_id=job_id,
+        lease_token=token,
+        ttl_seconds=600,
+        now=T0,
+    )
+    barrier = threading.Barrier(2)
+    created_flags: list[bool] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def call_commit() -> None:
+        guard = BudgetGuard(database, config, clock=clock)
+        barrier.wait()
+        try:
+            result = guard.commit(key, lease_token=token, now=T0)
+            with lock:
+                created_flags.append(bool(result["created"]))
+        except BaseException as exc:  # pragma: no cover - defensive
+            with lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=call_commit) for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sorted(created_flags) == [False, True]
+    status = budget.status(now=T0)
+    assert status["consumed"]["tasks"] == 1
+    assert status["reservation_counts"]["committed"] == 1
+    events = budget.list_events()
+    assert [event["event_type"] for event in events] == [
+        "reserved",
+        "committed",
+    ]
+
+
+# D2: consume with job_id enforces one committed charge per logical Job.
+def test_consume_job_id_is_idempotent_and_preserves_unbound_semantics(
+    database, clock, tmp_path
+):
+    clock.set(T0)
+    config = _config(tmp_path, budget_max_tasks_per_day=10)
+    store = _store(database, clock)
+    budget = BudgetGuard(database, config, clock=clock)
+    job = store.enqueue(job_type="test_job", dedupe_key="consume-job")["job"]
+    job_id = int(job["id"])
+
+    first = budget.consume(
+        "manual:first", {"tasks": 1}, job_id=job_id, now=T0
+    )
+    assert first["created"] is True
+    assert first["reservation"]["actual_resources"] == {"tasks": 1}
+    first_key = first["reservation"]["reservation_key"]
+    second = budget.consume(
+        "manual:second", {"tasks": 1}, job_id=job_id, now=T0
+    )
+    assert second["created"] is False
+    assert second["reservation"]["reservation_key"] == first_key
+    repeated_key = budget.consume(
+        "manual:first", {"tasks": 1}, job_id=job_id, now=T0
+    )
+    assert repeated_key["created"] is False
+
+    with pytest.raises(BudgetConflictError, match="different resources"):
+        budget.consume(
+            "manual:different", {"tasks": 2}, job_id=job_id, now=T0
+        )
+    status = budget.status(now=T0)
+    assert status["consumed"]["tasks"] == 1
+    assert status["reservation_counts"]["committed"] == 1
+    consumed_events = budget.list_events(event_type="consumed")
+    assert len(consumed_events) == 1
+    assert consumed_events[0]["reservation_key"] == first_key
+    assert len(budget.list_events()) == 1
+
+    unbound_first = budget.consume("unbound:first", {"tasks": 1}, now=T0)
+    unbound_second = budget.consume("unbound:second", {"tasks": 1}, now=T0)
+    assert unbound_first["created"] is True
+    assert unbound_second["created"] is True
+    assert budget.status(now=T0)["consumed"]["tasks"] == 3
+    assert budget.status(now=T0)["reservation_counts"]["committed"] == 3
+
+
+# D2: concurrent consume calls for the same logical Job charge once.
+def test_concurrent_consume_same_job_charges_once(database, clock, tmp_path):
+    clock.set(T0)
+    config = _config(tmp_path, budget_max_tasks_per_day=10)
+    store = _store(database, clock)
+    budget = BudgetGuard(database, config, clock=clock)
+    job = store.enqueue(job_type="test_job", dedupe_key="concurrent-consume")["job"]
+    job_id = int(job["id"])
+
+    barrier = threading.Barrier(2)
+    outcomes: list[tuple[bool, str]] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def call_consume(index: int) -> None:
+        guard = BudgetGuard(database, config, clock=clock)
+        barrier.wait()
+        try:
+            result = guard.consume(
+                f"manual:concurrent:{index}",
+                {"tasks": 1},
+                job_id=job_id,
+                now=T0,
+            )
+            with lock:
+                outcomes.append(
+                    (bool(result["created"]), str(result["reservation"]["reservation_key"]))
+                )
+        except BaseException as exc:  # pragma: no cover - defensive
+            with lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=call_consume, args=(index,))
+        for index in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sorted(item[0] for item in outcomes) == [False, True]
+    assert len({item[1] for item in outcomes}) == 1
+    status = budget.status(now=T0)
+    assert status["consumed"]["tasks"] == 1
+    assert status["reservation_counts"]["committed"] == 1
+    assert len(budget.list_events(event_type="consumed")) == 1
+
+
+# D3: direct complete() must not complete a job with an active reservation.
+def test_direct_complete_rejects_active_budget_reservation(
+    database, clock, tmp_path
+):
+    clock.set(T0)
+    config = _config(tmp_path, budget_max_tasks_per_day=10)
+    store = _store(database, clock)
+    budget = BudgetGuard(database, config, clock=clock)
+    job = store.enqueue(job_type="test_job", dedupe_key="direct-complete")["job"]
+    job_id = int(job["id"])
+    claimed = store.claim("worker-a", now=T0, lease_seconds=10)
+    assert claimed is not None
+    token = str(claimed["lease_token"])
+    key = _reservation_key(job_id, token)
+    budget.reserve(
+        key,
+        {"tasks": 1},
+        job_id=job_id,
+        lease_token=token,
+        ttl_seconds=600,
+        now=T0,
+    )
+
+    with pytest.raises(JobStateError, match="active budget reservation"):
+        store.complete(job_id, "worker-a", lease_token=token, now=T0)
+
+    job_row = store.get_job(job_id)
+    assert job_row is not None
+    assert job_row["status"] == "leased"
+    assert job_row["lease_token"] == token
+    assert job_row["finished_at"] is None
+    reservation = budget.get_reservation(key)
+    assert reservation is not None
+    assert reservation["status"] == "active"
+    status = budget.status(now=T0)
+    assert status["consumed"]["tasks"] == 0
+    assert status["active_reserved"]["tasks"] == 1
+    assert status["reservation_counts"]["active"] == 1
+    assert [event["event_type"] for event in budget.list_events()] == [
+        "reserved"
+    ]
+
+    finalized = store.complete_with_budget(
+        job_id,
+        "worker-a",
+        lease_token=token,
+        budget_guard=budget,
+        reservation_key=key,
+        now=T0,
+    )
+    assert finalized["job"]["status"] == "completed"
+    assert finalized["budget"]["created"] is True
+    _assert_single_charge(budget, job_id)
+    assert budget.status(now=T0)["active_reserved"]["tasks"] == 0

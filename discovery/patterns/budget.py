@@ -34,6 +34,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
 
 from discovery.database.models import (
+    AnalysisJob,
     Stage8BudgetEvent,
     Stage8BudgetReservation,
 )
@@ -61,6 +62,7 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$")
 _PERIOD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _RESERVATIONS = Stage8BudgetReservation.__table__
 _EVENTS = Stage8BudgetEvent.__table__
+_JOBS = AnalysisJob.__table__
 
 
 class BudgetError(RuntimeError):
@@ -273,6 +275,47 @@ class BudgetGuard:
             stored, lease_token
         ):
             raise BudgetConflictError("lease token does not match the reservation")
+
+    @staticmethod
+    def _require_live_job_lease_for_commit(
+        connection: Connection,
+        *,
+        job_id: int,
+        lease_token: str | None,
+        timestamp: datetime,
+    ) -> None:
+        job = (
+            connection.execute(
+                select(
+                    _JOBS.c.id,
+                    _JOBS.c.status,
+                    _JOBS.c.lease_token,
+                    _JOBS.c.lease_expires_at,
+                ).where(_JOBS.c.id == int(job_id))
+            )
+            .mappings()
+            .first()
+        )
+        if job is None:
+            raise BudgetConflictError(
+                f"job {job_id} does not exist for this reservation"
+            )
+        if job["status"] != "leased":
+            raise BudgetConflictError(
+                f"job {job_id} is not leased (status={job['status']})"
+            )
+        stored_token = job["lease_token"]
+        if (
+            not isinstance(stored_token, str)
+            or not isinstance(lease_token, str)
+            or not hmac.compare_digest(stored_token, lease_token)
+        ):
+            raise BudgetConflictError(
+                "lease token does not match the live job lease"
+            )
+        expires_at = job["lease_expires_at"]
+        if not isinstance(expires_at, datetime) or to_utc(expires_at) <= timestamp:
+            raise BudgetConflictError(f"job {job_id} lease has expired")
 
     @staticmethod
     def _usage(connection: Connection, period_key: str) -> dict[str, object]:
@@ -697,6 +740,13 @@ class BudgetGuard:
                 raise BudgetReservationError(f"reservation {key} does not exist")
             self._check_token(row, token)
             if row["job_id"] is not None:
+                if row["status"] == "active":
+                    self._require_live_job_lease_for_commit(
+                        connection,
+                        job_id=int(row["job_id"]),
+                        lease_token=token,
+                        timestamp=timestamp,
+                    )
                 return self._commit_job_row_on_connection(
                     connection,
                     row=row,
@@ -948,69 +998,94 @@ class BudgetGuard:
                     )
                 result = {"created": False, "reservation": existing}
             else:
-                usage = self._usage(connection, period)
-                available = self._available(usage)
-                shortfalls = {
-                    name: {
-                        "requested": amount,
-                        "available": available[name],
-                        "limit": int(self.limits[name]),
-                    }
-                    for name, amount in requested.items()
-                    if amount > available[name]
-                }
-                if shortfalls:
-                    self._insert_event(
-                        connection,
-                        event_type="denied",
-                        reservation_key=key,
-                        job_id=job,
-                        period_key=period,
-                        resources=requested,
-                        details={
-                            "operation": "consume",
-                            "shortfalls": shortfalls,
-                            "available": available,
-                            "limits": dict(self.limits),
-                        },
-                        now=timestamp,
+                existing_job_charge = None
+                if job is not None:
+                    existing_job_charge = (
+                        connection.execute(
+                            select(_RESERVATIONS)
+                            .where(
+                                _RESERVATIONS.c.job_id == job,
+                                _RESERVATIONS.c.status == "committed",
+                            )
+                            .order_by(_RESERVATIONS.c.id.asc())
+                            .limit(1)
+                        )
+                        .mappings()
+                        .first()
                     )
-                    denial = {
-                        "resources": requested,
-                        "available": available,
-                        "shortfalls": shortfalls,
+                if existing_job_charge is not None:
+                    if dict(existing_job_charge["actual_resources"] or {}) != requested:
+                        raise BudgetConflictError(
+                            "job already has committed consumption with different resources"
+                        )
+                    result = {
+                        "created": False,
+                        "reservation": dict(existing_job_charge),
                     }
                 else:
-                    proxy = connection.execute(
-                        insert(_RESERVATIONS).values(
+                    usage = self._usage(connection, period)
+                    available = self._available(usage)
+                    shortfalls = {
+                        name: {
+                            "requested": amount,
+                            "available": available[name],
+                            "limit": int(self.limits[name]),
+                        }
+                        for name, amount in requested.items()
+                        if amount > available[name]
+                    }
+                    if shortfalls:
+                        self._insert_event(
+                            connection,
+                            event_type="denied",
                             reservation_key=key,
                             job_id=job,
-                            lease_token=None,
                             period_key=period,
-                            status="committed",
-                            reserved_resources=requested,
-                            actual_resources=requested,
-                            created_at=timestamp,
-                            updated_at=timestamp,
-                            expires_at=timestamp,
-                            finalized_at=timestamp,
-                            reason=None,
+                            resources=requested,
+                            details={
+                                "operation": "consume",
+                                "shortfalls": shortfalls,
+                                "available": available,
+                                "limits": dict(self.limits),
+                            },
+                            now=timestamp,
                         )
-                    )
-                    reservation_id = int(proxy.inserted_primary_key[0])
-                    self._insert_event(
-                        connection,
-                        event_type="consumed",
-                        reservation_key=key,
-                        job_id=job,
-                        period_key=period,
-                        resources=requested,
-                        details=None,
-                        now=timestamp,
-                    )
-                    row = self._select_by_id(connection, reservation_id)
-                    assert row is not None
-                    result = {"created": True, "reservation": row}
+                        denial = {
+                            "resources": requested,
+                            "available": available,
+                            "shortfalls": shortfalls,
+                        }
+                    else:
+                        proxy = connection.execute(
+                            insert(_RESERVATIONS).values(
+                                reservation_key=key,
+                                job_id=job,
+                                lease_token=None,
+                                period_key=period,
+                                status="committed",
+                                reserved_resources=requested,
+                                actual_resources=requested,
+                                created_at=timestamp,
+                                updated_at=timestamp,
+                                expires_at=timestamp,
+                                finalized_at=timestamp,
+                                reason=None,
+                            )
+                        )
+                        reservation_id = int(proxy.inserted_primary_key[0])
+                        self._insert_event(
+                            connection,
+                            event_type="consumed",
+                            reservation_key=key,
+                            job_id=job,
+                            period_key=period,
+                            resources=requested,
+                            details=None,
+                            now=timestamp,
+                        )
+                        row = self._select_by_id(connection, reservation_id)
+                        assert row is not None
+                        result = {"created": True, "reservation": row}
         if denial is not None:
             raise BudgetExceeded(
                 "budget exceeded: "

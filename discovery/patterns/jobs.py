@@ -26,13 +26,14 @@ from datetime import datetime, timedelta
 from sqlalchemy import func, insert, or_, select, update
 from sqlalchemy.engine import Connection
 
-from discovery.database.models import AnalysisJob
+from discovery.database.models import AnalysisJob, Stage8BudgetReservation
 from discovery.timeutils import to_utc, utc_now
 
 JOB_STATUSES = ("pending", "leased", "completed", "failed", "cancelled")
 _JOB_TYPE_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 _WORKER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _JOBS = AnalysisJob.__table__
+_BUDGET_RESERVATIONS = Stage8BudgetReservation.__table__
 
 
 class AnalysisJobError(RuntimeError):
@@ -504,6 +505,21 @@ class AnalysisJobStore:
         row = self._require_live_lease(
             connection, int(job_id), worker_id, lease_token, timestamp
         )
+        active_reservation = connection.execute(
+            select(_BUDGET_RESERVATIONS.c.reservation_key)
+            .where(
+                _BUDGET_RESERVATIONS.c.job_id == int(job_id),
+                _BUDGET_RESERVATIONS.c.status == "active",
+            )
+            .order_by(_BUDGET_RESERVATIONS.c.id.asc())
+            .limit(1)
+        ).scalar_one_or_none()
+        if active_reservation is not None:
+            raise JobStateError(
+                f"cannot complete job {job_id} while active budget reservation "
+                f"exists ({active_reservation}); use complete_with_budget() "
+                "or release the reservation first"
+            )
         return self._update_leased(
             connection,
             int(job_id),

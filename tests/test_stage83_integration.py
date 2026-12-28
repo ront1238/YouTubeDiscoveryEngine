@@ -823,8 +823,8 @@ def test_expired_lease_recovery_releases_only_exact_stale_lease(
     older_run_token = "older-run-token"
     older_run_key = f"job:{claimed['id']}:{older_run_token}"
     same_token_other_job_key = f"job:{job_b['id']}:{token}"
-    committed_token = "committed-token"
-    committed_key = f"job:{claimed['id']}:{committed_token}"
+    committed_token = token
+    committed_key = f"job:{claimed['id']}:committed-copy"
 
     budget.reserve(
         exact_key,
