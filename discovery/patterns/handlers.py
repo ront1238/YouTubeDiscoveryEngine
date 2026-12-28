@@ -1,9 +1,10 @@
-"""Built-in Stage 8.2 job handlers and job-type constants.
+"""Built-in Stage 8.2/8.3 job handlers and job-type constants.
 
 Handlers are deliberately thin, idempotent orchestration around the Stage 8.1
 stores. No paid or external vision/AI request is made. Thumbnail fetching uses
 the bounded allowlisted ThumbnailStore; feature extraction uses deterministic
-local extractors.
+local extractors; pattern analysis uses the deterministic local
+PatternAnalysisEngine.
 """
 from __future__ import annotations
 
@@ -16,7 +17,9 @@ from typing import Any
 from sqlalchemy import select
 
 from discovery.database.models import Video, VideoMetadataSnapshot, VideoThumbnailObservation
+from discovery.patterns.analysis import PatternAnalysisEngine
 from discovery.patterns.config import Stage8Config
+from discovery.patterns.dataset import PatternAnalysisConfig
 from discovery.patterns.extractors import (
     AssetIntegrityError,
     ExtractionVersions,
@@ -47,10 +50,12 @@ from discovery.vision.thumbnails import (
 JOB_THUMBNAIL_FETCH = "thumbnail_fetch"
 JOB_EXTRACT_THUMBNAIL_FEATURES = "extract_thumbnail_features"
 JOB_EXTRACT_METADATA_FEATURES = "extract_metadata_features"
+JOB_PATTERN_ANALYSIS = "pattern_analysis"
 BUILTIN_JOB_TYPES = (
     JOB_THUMBNAIL_FETCH,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
     JOB_EXTRACT_METADATA_FEATURES,
+    JOB_PATTERN_ANALYSIS,
 )
 _RETRYABLE_OBSERVATION_STATUSES = frozenset({MISSING, NETWORK_ERROR, HTTP_ERROR})
 _VARIANT_RE = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -431,6 +436,108 @@ class MetadataFeatureHandler:
         return outcome.as_dict()
 
 
+class PatternAnalysisHandler:
+    """Run deterministic Stage 8.3 pattern analysis as a durable job."""
+
+    job_type = JOB_PATTERN_ANALYSIS
+
+    def __init__(
+        self,
+        database,
+        config: Stage8Config,
+        *,
+        clock: Callable[[], datetime] = utc_now,
+        engine_factory: Callable[[object, Stage8Config, Callable[[], datetime]], object]
+        | None = None,
+    ) -> None:
+        self.db = database
+        self.config = config
+        self._clock = clock
+        self._engine_factory = engine_factory
+
+    def reserve_resources(self, job: Mapping[str, object]) -> dict[str, int]:
+        return {"tasks": 1}
+
+    def _analysis_config(
+        self, payload: Mapping[str, object]
+    ) -> PatternAnalysisConfig | None:
+        raw = payload.get("parameters")
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise JobExecutionError(
+                "parameters must be a JSON object",
+                retryable=False,
+                code="invalid_payload",
+            )
+        overrides = dict(raw)
+        unknown = sorted(
+            set(overrides) - set(PatternAnalysisConfig.__slots__)
+        )
+        if unknown:
+            raise JobExecutionError(
+                "unknown pattern analysis parameters: " + ", ".join(unknown),
+                retryable=False,
+                code="invalid_payload",
+            )
+        try:
+            return PatternAnalysisConfig.from_stage8_config(
+                self.config, **overrides
+            )
+        except (TypeError, ValueError) as exc:
+            raise JobExecutionError(
+                f"invalid pattern analysis parameters: {exc}",
+                retryable=False,
+                code="invalid_payload",
+            ) from exc
+
+    def handle(self, job: Mapping[str, object], context: object) -> dict[str, object]:
+        payload = _payload(job)
+        as_of = _optional_timestamp(payload, "as_of")
+        analysis_config = self._analysis_config(payload)
+        raise_if_lost = getattr(context, "raise_if_lease_lost", None)
+        if callable(raise_if_lost):
+            raise_if_lost()
+        try:
+            engine = (
+                self._engine_factory(self.db, self.config, self._clock)
+                if self._engine_factory is not None
+                else PatternAnalysisEngine(
+                    self.db, self.config, clock=self._clock
+                )
+            )
+            result = engine.analyze(as_of=as_of, config=analysis_config)
+        except JobExecutionError:
+            raise
+        except (ValueError, TypeError, LookupError, KeyError) as exc:
+            raise JobExecutionError(
+                f"pattern analysis validation error: {exc}",
+                retryable=False,
+                code="pattern_analysis_invalid",
+            ) from exc
+        except Exception as exc:
+            raise JobExecutionError(
+                f"pattern analysis failed: {type(exc).__name__}: {exc}",
+                retryable=True,
+                code="pattern_analysis_failed",
+            ) from exc
+        raise_if_lost = getattr(context, "raise_if_lease_lost", None)
+        if callable(raise_if_lost):
+            raise_if_lost()
+        return {
+            "run_id": int(result.run_id),
+            "run_key": str(result.run_key),
+            "status": str(result.status),
+            "as_of": result.as_of.isoformat(),
+            "calculated_at": result.calculated_at.isoformat(),
+            "hypotheses_count": int(result.hypotheses_count),
+            "counterexamples_count": int(result.counterexamples_count),
+            "validations_count": int(result.validations_count),
+            "reused_existing": bool(result.reused_existing),
+            "limitations": list(result.limitations),
+        }
+
+
 def build_default_handlers(
     database,
     config: Stage8Config,
@@ -439,6 +546,10 @@ def build_default_handlers(
     clock: Callable[[], datetime] = utc_now,
     thumbnail_store_factory: Callable[[], ThumbnailStore] | None = None,
     extraction_service_factory: Callable[[], FeatureExtractionService] | None = None,
+    pattern_engine_factory: Callable[
+        [object, Stage8Config, Callable[[], datetime]], object
+    ]
+    | None = None,
     feature_set_key: str | None = None,
 ) -> dict[str, object]:
     store = job_store or _make_job_store(database, config, clock)
@@ -463,6 +574,12 @@ def build_default_handlers(
             service_factory=extraction_service_factory,
             clock=clock,
         ),
+        JOB_PATTERN_ANALYSIS: PatternAnalysisHandler(
+            database,
+            config,
+            clock=clock,
+            engine_factory=pattern_engine_factory,
+        ),
     }
 
 
@@ -470,9 +587,11 @@ __all__ = [
     "BUILTIN_JOB_TYPES",
     "JOB_EXTRACT_METADATA_FEATURES",
     "JOB_EXTRACT_THUMBNAIL_FEATURES",
+    "JOB_PATTERN_ANALYSIS",
     "JOB_THUMBNAIL_FETCH",
     "JobExecutionError",
     "MetadataFeatureHandler",
+    "PatternAnalysisHandler",
     "ThumbnailFeatureHandler",
     "ThumbnailFetchHandler",
     "build_default_handlers",

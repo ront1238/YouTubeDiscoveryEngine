@@ -55,6 +55,7 @@ from discovery.opportunities import (
 )
 from discovery.patterns import (
     BudgetGuard,
+    PatternAnalysisEngine,
     Stage8Config,
     Stage8Scheduler,
     Stage8Worker,
@@ -395,6 +396,21 @@ def _add_stage8_arguments(sub) -> None:
     )
     reconcile.add_argument("--apply", action="store_true")
     reconcile.add_argument("--min-age-seconds", type=int_between(0, 31_536_000), default=3600)
+
+    analyze = stage8_sub.add_parser(
+        "analyze", help="Enqueue a deterministic Stage 8.3 pattern-analysis job"
+    )
+    analyze.add_argument(
+        "--as-of",
+        type=timestamp_argument,
+        default=None,
+        help="point-in-time cutoff (ISO-8601); defaults to enqueue time",
+    )
+
+    report = stage8_sub.add_parser(
+        "report", help="Show the latest completed pattern-analysis report"
+    )
+    report.add_argument("--json", action="store_true", dest="as_json")
 
     worker = stage8_sub.add_parser(
         "worker",
@@ -2290,6 +2306,16 @@ def _handle_stage8(args: argparse.Namespace, repository: Repository | None) -> i
             "  vision_adapter_enabled: "
             f"{'yes' if config.vision_adapter_enabled else 'no'}"
         )
+        print(f"  pattern_max_videos: {config.pattern_max_videos}")
+        print(f"  pattern_max_analysis_seconds: {config.pattern_max_analysis_seconds}")
+        print(f"  pattern_bootstrap_iterations: {config.pattern_bootstrap_iterations}")
+        print(f"  pattern_random_seed: {config.pattern_random_seed}")
+        print(f"  pattern_min_group_videos: {config.pattern_min_group_videos}")
+        print(f"  pattern_min_group_channels: {config.pattern_min_group_channels}")
+        print(
+            "  pattern_success_min_views_per_day: "
+            f"{config.pattern_success_min_views_per_day}"
+        )
         return 0
     if repository is None:
         raise ValueError("Stage 8 command requires a database")
@@ -2375,6 +2401,150 @@ def _handle_stage8(args: argparse.Namespace, repository: Repository | None) -> i
             min_age_seconds=int(args.min_age_seconds),
         )
         print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+        return 0
+    if action == "analyze":
+        scheduler = Stage8Scheduler(db, config)
+        result = scheduler.enqueue_pattern_analysis(as_of=args.as_of)
+        job = result["job"]
+        print(
+            f"pattern_analysis job #{job['id']} "
+            f"{'created' if result['created'] else 'already exists'} "
+            f"status={job['status']} as_of={result['as_of']}"
+        )
+        return 0
+    if action == "report":
+        engine = PatternAnalysisEngine(db, config)
+        run = engine.get_latest_completed_run()
+        if run is None:
+            print(
+                "No completed pattern analysis found. "
+                "Run `python main.py stage8 analyze` and `python main.py stage8 worker`.",
+                file=sys.stderr,
+            )
+            return 1
+        run_id = int(run["id"])
+        hypotheses = engine.list_hypotheses(run_id=run_id)
+        entries = [
+            {
+                "hypothesis": hypothesis,
+                "counterexamples": engine.list_counterexamples(
+                    hypothesis_id=int(hypothesis["id"])
+                ),
+            }
+            for hypothesis in hypotheses
+        ]
+        confidence_note = (
+            "confidence values describe data/evidence quality, not the "
+            "probability of success or a causal claim"
+        )
+        if getattr(args, "as_json", False):
+            payload = {
+                "run": run,
+                "hypotheses_count": len(hypotheses),
+                "hypotheses": entries,
+                "confidence_note": confidence_note,
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            return 0
+        print(f"PATTERN ANALYSIS REPORT — run #{run_id}")
+        print(
+            f"  as_of={_format_timestamp(run.get('as_of'))} | "
+            f"calculated_at={_format_timestamp(run.get('calculated_at'))} | "
+            f"algorithm={run.get('algorithm_version')} | status={run.get('status')}"
+        )
+        print(
+            f"  hypotheses={len(hypotheses)} | run_key={run.get('run_key')} | "
+            f"input_fingerprint={run.get('input_fingerprint')}"
+        )
+        print(f"  confidence note: {confidence_note}.")
+        run_limitations = run.get("limitations") or []
+        print(
+            "  limitations: "
+            + (
+                ", ".join(str(item) for item in run_limitations)
+                if run_limitations
+                else "none"
+            )
+        )
+        if not hypotheses:
+            print("  No hypotheses were produced in this run.")
+            return 0
+        for index, entry in enumerate(entries, start=1):
+            hypothesis = entry["hypothesis"]
+            definition = (
+                hypothesis.get("definition")
+                if isinstance(hypothesis.get("definition"), dict)
+                else {}
+            )
+            observed = (
+                hypothesis.get("observed_facts")
+                if isinstance(hypothesis.get("observed_facts"), dict)
+                else {}
+            )
+            feature_name = (
+                definition.get("feature_name")
+                or observed.get("feature_name")
+                or "unknown"
+            )
+            feature_kind = (
+                definition.get("feature_kind")
+                or observed.get("feature_kind")
+                or "unknown"
+            )
+            direction = (
+                definition.get("direction")
+                or observed.get("direction")
+                or "unknown"
+            )
+            print(
+                f"\n  {index}. {hypothesis.get('name')} "
+                f"[{hypothesis.get('hypothesis_key')} v{hypothesis.get('version')}]"
+            )
+            print(
+                f"     status={hypothesis.get('status')} | "
+                f"validation={hypothesis.get('validation_status')} | "
+                f"feature={feature_name} ({feature_kind}) | direction={direction}"
+            )
+            print(
+                f"     sample: videos={hypothesis.get('sample_videos')} "
+                f"channels={hypothesis.get('sample_channels')} | "
+                f"control: videos={hypothesis.get('control_videos')} "
+                f"channels={hypothesis.get('control_channels')}"
+            )
+            print(
+                f"     supporting: videos={hypothesis.get('supporting_videos')} "
+                f"channels={hypothesis.get('supporting_channels')}"
+            )
+            print(
+                "     confidence: "
+                f"data={_format_float(hypothesis.get('data_confidence'), 2)} "
+                f"evidence={_format_float(hypothesis.get('evidence_confidence'), 2)} "
+                "(quality of data/evidence, not probability of success)"
+            )
+            hypothesis_limitations = hypothesis.get("limitations") or []
+            print(
+                "     limitations: "
+                + (
+                    ", ".join(str(item) for item in hypothesis_limitations)
+                    if hypothesis_limitations
+                    else "none"
+                )
+            )
+            counterexamples = entry["counterexamples"]
+            if not counterexamples:
+                print("     counterexamples: none")
+                continue
+            print(f"     counterexamples ({len(counterexamples)}):")
+            for counterexample in counterexamples:
+                target = (
+                    counterexample.get("video_id")
+                    or counterexample.get("channel_id")
+                    or "-"
+                )
+                print(
+                    f"       - [{counterexample.get('category')}] "
+                    f"target={target}: {counterexample.get('reason')}"
+                )
         return 0
     if action == "worker":
         if not config.worker_enabled:

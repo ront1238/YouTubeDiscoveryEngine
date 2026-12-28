@@ -43,10 +43,19 @@ STAGE82_TABLES: tuple[str, ...] = (
     "stage8_budget_reservations",
     "stage8_budget_events",
 )
-STAGE8_TABLES: tuple[str, ...] = STAGE81_TABLES + STAGE82_TABLES
+STAGE83_TABLES: tuple[str, ...] = (
+    "pattern_runs",
+    "pattern_hypotheses",
+    "pattern_observations",
+    "pattern_evidence",
+    "pattern_counterexamples",
+    "pattern_validations",
+    "pattern_snapshots",
+)
+STAGE8_TABLES: tuple[str, ...] = STAGE81_TABLES + STAGE82_TABLES + STAGE83_TABLES
 _STAGE8_METADATA_COLUMNS = ("description", "topic_categories")
-STAGE8_SCHEMA_VERSION = "0013"
-STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011", "0012", "0013"})
+STAGE8_SCHEMA_VERSION = "0014"
+STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011", "0012", "0013", "0014"})
 
 _CHECK_NAME_RE = re.compile(
     r"CONSTRAINT\s+[\"`\[]?(?P<name>[A-Za-z0-9_]+)[\"`\]]?\s+CHECK\b",
@@ -128,14 +137,18 @@ def _expected_schema(
     include_stage7: bool = True,
     include_stage8: bool = True,
     include_stage82: bool = True,
+    include_stage83: bool = True,
 ) -> dict[str, dict[str, object]]:
     excluded = set()
     if not include_stage7:
         excluded.update(STAGE7_TABLES)
     if not include_stage8:
         excluded.update(STAGE8_TABLES)
-    elif not include_stage82:
-        excluded.update(STAGE82_TABLES)
+    else:
+        if not include_stage82:
+            excluded.update(STAGE82_TABLES)
+        if not include_stage83:
+            excluded.update(STAGE83_TABLES)
     schema: dict[str, dict[str, object]] = {}
     for table in Base.metadata.sorted_tables:
         if table.name in excluded:
@@ -339,10 +352,18 @@ def _validate_schema(
         "0011",
         "0012",
     }
+    include_stage83 = expected_schema_version not in {
+        "0009",
+        "0010",
+        "0011",
+        "0012",
+        "0013",
+    }
     expected = _expected_schema(
         include_stage7=not legacy_schema,
         include_stage8=include_stage8,
         include_stage82=include_stage82,
+        include_stage83=include_stage83,
     )
     if stage6_only:
         required_stage6 = list(STAGE6_TABLES)

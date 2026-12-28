@@ -8,7 +8,7 @@ thumbnail/feature stores under Budget Guard reservations.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 
 from sqlalchemy import select
@@ -19,10 +19,12 @@ from discovery.database.models import (
     VideoThumbnailObservation,
 )
 from discovery.patterns.config import Stage8Config
+from discovery.patterns.dataset import PatternAnalysisConfig, canonical_json
 from discovery.patterns.extractors import ExtractionVersions
 from discovery.patterns.handlers import (
     JOB_EXTRACT_METADATA_FEATURES,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
+    JOB_PATTERN_ANALYSIS,
     JOB_THUMBNAIL_FETCH,
 )
 from discovery.patterns.jobs import AnalysisJobStore
@@ -224,6 +226,81 @@ class Stage8Scheduler:
         )
         return {"kind": "extract_metadata_features", **result}
 
+    def enqueue_collected_video(
+        self, video_id: str, *, priority: int = 0
+    ) -> dict[str, object]:
+        """Auto-enqueue jobs after Collector upserted a video.
+
+        Chooses the best observed thumbnail variant (maxres → standard → high →
+        medium → default) and the latest visible metadata snapshot. Unchanged
+        data maps to the same dedupe keys, so repeated refreshes are idempotent.
+        """
+
+        if not isinstance(video_id, str) or not video_id.strip():
+            raise ValueError("video_id must be a non-empty string")
+        video_id = video_id.strip()
+        now = to_utc(self._clock())
+        preferred_variants = ("maxres", "standard", "high", "medium", "default")
+        with self.db.session() as session:
+            if session.get(Video, video_id) is None:
+                raise LookupError(f"Video {video_id} does not exist")
+            chosen_variant: str | None = None
+            chosen_row: VideoThumbnailObservation | None = None
+            for variant in preferred_variants:
+                row = session.scalars(
+                    select(VideoThumbnailObservation)
+                    .where(
+                        VideoThumbnailObservation.video_id == video_id,
+                        VideoThumbnailObservation.variant == variant,
+                        VideoThumbnailObservation.status == URL_OBSERVED,
+                        VideoThumbnailObservation.observed_at <= now,
+                    )
+                    .order_by(
+                        VideoThumbnailObservation.observed_at.desc(),
+                        VideoThumbnailObservation.id.desc(),
+                    )
+                    .limit(1)
+                ).first()
+                if row is not None:
+                    chosen_variant = variant
+                    chosen_row = row
+                    break
+            snapshot = session.scalars(
+                select(VideoMetadataSnapshot)
+                .where(
+                    VideoMetadataSnapshot.video_id == video_id,
+                    VideoMetadataSnapshot.captured_at <= now,
+                )
+                .order_by(
+                    VideoMetadataSnapshot.captured_at.desc(),
+                    VideoMetadataSnapshot.id.desc(),
+                )
+                .limit(1)
+            ).first()
+            snapshot_id = int(snapshot.id) if snapshot is not None else None
+        thumbnail_job = None
+        if chosen_row is not None and chosen_variant is not None:
+            thumbnail_job = self.enqueue_thumbnail_fetch(
+                video_id,
+                variant=chosen_variant,
+                source_url=chosen_row.source_url,
+                url_observation_id=int(chosen_row.id),
+                run_id=chosen_row.run_id,
+                priority=priority,
+            )
+        metadata_job = None
+        if snapshot_id is not None:
+            metadata_job = self.enqueue_metadata_feature_extraction(
+                video_id, snapshot_id=snapshot_id, priority=priority
+            )
+        return {
+            "video_id": video_id,
+            "thumbnail_job": thumbnail_job,
+            "metadata_job": metadata_job,
+            "chosen_variant": chosen_variant,
+            "snapshot_id": snapshot_id,
+        }
+
     def enqueue_for_video(
         self,
         video_id: str,
@@ -301,6 +378,89 @@ class Stage8Scheduler:
             "thumbnail_jobs": thumbnail_jobs,
             "metadata_job": metadata_job,
             "missing_variants": missing_variants,
+        }
+
+    def enqueue_pattern_analysis(
+        self,
+        *,
+        as_of: datetime | None = None,
+        parameters: Mapping[str, object] | None = None,
+        priority: int = 0,
+    ) -> dict[str, object]:
+        """Enqueue a reproducible Stage 8.3 pattern-analysis run.
+
+        An explicit ``as_of`` is normalized to UTC and participates in the
+        dedupe key, so the same cutoff/parameters resolves to one task while
+        different cutoffs create distinct historical-period tasks.
+
+        ``as_of=None`` means "latest available" and is deduplicated by
+        algorithm version and effective parameters only, independent of the
+        scheduler clock. The first request captures its resolved clock in the
+        job payload for reproducibility; later implicit requests return that
+        existing task instead of creating duplicates as time advances.
+
+        The optional ``parameters`` mapping overrides PatternAnalysisConfig
+        fields for this launch without mutating the shared Stage8Config.
+        """
+
+        raw_parameters = {} if parameters is None else parameters
+        if not isinstance(raw_parameters, Mapping):
+            raise ValueError("parameters must be a mapping")
+        overrides = dict(raw_parameters)
+        unknown = sorted(
+            set(overrides) - set(PatternAnalysisConfig.__slots__)
+        )
+        if unknown:
+            raise ValueError(
+                "unknown pattern analysis parameters: " + ", ".join(unknown)
+            )
+        try:
+            effective = PatternAnalysisConfig.from_stage8_config(
+                self.config, **overrides
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"invalid pattern analysis parameters: {exc}"
+            ) from exc
+        explicit_as_of = to_utc(as_of) if as_of is not None else None
+        resolved_as_of = (
+            explicit_as_of if explicit_as_of is not None else to_utc(self._clock())
+        )
+        payload: dict[str, object] = {
+            "as_of": resolved_as_of.isoformat(),
+        }
+        if overrides:
+            payload["parameters"] = overrides
+        token = hashlib.sha256(
+            canonical_json(
+                {
+                    "as_of": (
+                        explicit_as_of.isoformat()
+                        if explicit_as_of is not None
+                        else None
+                    ),
+                    "algorithm_version": effective.algorithm_version,
+                    "parameters": effective.parameters(),
+                }
+            )
+        ).hexdigest()
+        result = self.job_store.enqueue(
+            job_type=JOB_PATTERN_ANALYSIS,
+            dedupe_key=_fit_key(f"pattern_analysis:{token}"),
+            payload=payload,
+            priority=priority,
+        )
+        job_payload = result["job"].get("payload")
+        result_as_of = (
+            str(job_payload["as_of"])
+            if isinstance(job_payload, Mapping)
+            and isinstance(job_payload.get("as_of"), str)
+            else resolved_as_of.isoformat()
+        )
+        return {
+            "kind": "pattern_analysis",
+            "as_of": result_as_of,
+            **result,
         }
 
 

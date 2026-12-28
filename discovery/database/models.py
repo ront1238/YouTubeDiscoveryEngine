@@ -2045,3 +2045,371 @@ class Stage8BudgetEvent(Base):
     resources: Mapped[dict] = mapped_column(JSON, nullable=False)
     details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+class PatternRun(Base):
+    """One reproducible Stage 8.3 pattern-detection calculation run."""
+
+    __tablename__ = "pattern_runs"
+    __table_args__ = (
+        UniqueConstraint("run_key", name="uq_pattern_runs_run_key"),
+        CheckConstraint(
+            "status IN ('completed','partial','failed','insufficient_data')",
+            name="ck_pattern_runs_status",
+        ),
+        Index("ix_pattern_runs_as_of", "as_of"),
+        Index("ix_pattern_runs_calculated_at", "calculated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    calculated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    input_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    parameters: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    dataset_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    limitations: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class PatternHypothesis(Base):
+    """Versioned hypothesis row; history and lineage are append-only."""
+
+    __tablename__ = "pattern_hypotheses"
+    __table_args__ = (
+        UniqueConstraint(
+            "hypothesis_key",
+            "version",
+            name="uq_pattern_hypotheses_key_version",
+        ),
+        CheckConstraint(
+            "status IN ('preliminary','emerging','supported','weakened','rejected','insufficient_data')",
+            name="ck_pattern_hypotheses_status",
+        ),
+        CheckConstraint("version >= 1", name="ck_pattern_hypotheses_version"),
+        CheckConstraint(
+            "data_confidence IS NULL OR (data_confidence >= 0.0 AND data_confidence <= 1.0)",
+            name="ck_pattern_hypotheses_data_confidence",
+        ),
+        CheckConstraint(
+            "evidence_confidence IS NULL OR (evidence_confidence >= 0.0 AND evidence_confidence <= 1.0)",
+            name="ck_pattern_hypotheses_evidence_confidence",
+        ),
+        CheckConstraint(
+            "replication_confidence IS NULL OR (replication_confidence >= 0.0 AND replication_confidence <= 1.0)",
+            name="ck_pattern_hypotheses_replication_confidence",
+        ),
+        CheckConstraint(
+            "sample_videos >= 0 AND sample_channels >= 0 AND supporting_videos >= 0 "
+            "AND supporting_channels >= 0 AND control_videos >= 0 AND control_channels >= 0",
+            name="ck_pattern_hypotheses_counts",
+        ),
+        Index("ix_pattern_hypotheses_key_version", "hypothesis_key", "version"),
+        Index("ix_pattern_hypotheses_status", "status"),
+        Index("ix_pattern_hypotheses_run_id", "pattern_run_id"),
+        Index("ix_pattern_hypotheses_parent_id", "parent_hypothesis_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hypothesis_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    parent_hypothesis_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_hypotheses.id",
+            ondelete="SET NULL",
+            name="fk_pattern_hypotheses_parent_id",
+        ),
+        nullable=True,
+    )
+    pattern_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_runs.id",
+            ondelete="CASCADE",
+            name="fk_pattern_hypotheses_run_id",
+        ),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    mechanic_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    definition: Mapped[dict] = mapped_column(JSON, nullable=False)
+    observed_facts: Mapped[dict] = mapped_column(JSON, nullable=False)
+    association: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    validation_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    data_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    association_strength: Mapped[float | None] = mapped_column(Float, nullable=True)
+    replication_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sample_videos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    sample_channels: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    supporting_videos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    supporting_channels: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    control_videos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    control_channels: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    early_signal: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    early_signal_reasons: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    limitations: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class PatternObservation(Base):
+    """Feature distribution/comparison statistics for one hypothesis/split."""
+
+    __tablename__ = "pattern_observations"
+    __table_args__ = (
+        CheckConstraint(
+            "split IN ('discovery','holdout','all')",
+            name="ck_pattern_observations_split",
+        ),
+        CheckConstraint(
+            "feature_kind IN ('boolean','numeric','categorical')",
+            name="ck_pattern_observations_feature_kind",
+        ),
+        Index("ix_pattern_observations_hypothesis", "hypothesis_id"),
+        Index("ix_pattern_observations_run_id", "pattern_run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hypothesis_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_hypotheses.id",
+            ondelete="CASCADE",
+            name="fk_pattern_observations_hypothesis_id",
+        ),
+        nullable=False,
+    )
+    pattern_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_runs.id",
+            ondelete="CASCADE",
+            name="fk_pattern_observations_run_id",
+        ),
+        nullable=False,
+    )
+    feature_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    feature_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    split: Mapped[str] = mapped_column(String(16), nullable=False)
+    success_n: Mapped[int] = mapped_column(Integer, nullable=False)
+    success_channels: Mapped[int] = mapped_column(Integer, nullable=False)
+    success_support: Mapped[int] = mapped_column(Integer, nullable=False)
+    success_prevalence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    control_n: Mapped[int] = mapped_column(Integer, nullable=False)
+    control_channels: Mapped[int] = mapped_column(Integer, nullable=False)
+    control_support: Mapped[int] = mapped_column(Integer, nullable=False)
+    control_prevalence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prevalence_difference: Mapped[float | None] = mapped_column(Float, nullable=True)
+    effect_size: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ci_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ci_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    p_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    adjusted_p_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    robustness: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    data_quality: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class PatternEvidence(Base):
+    """Video-level supporting evidence linked to a hypothesis version."""
+
+    __tablename__ = "pattern_evidence"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('supporting','contradicting')",
+            name="ck_pattern_evidence_role",
+        ),
+        CheckConstraint(
+            "group_name IN ('fast_growing','control')",
+            name="ck_pattern_evidence_group_name",
+        ),
+        Index("ix_pattern_evidence_hypothesis", "hypothesis_id"),
+        Index("ix_pattern_evidence_run_id", "pattern_run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hypothesis_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_hypotheses.id",
+            ondelete="CASCADE",
+            name="fk_pattern_evidence_hypothesis_id",
+        ),
+        nullable=False,
+    )
+    pattern_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_runs.id",
+            ondelete="CASCADE",
+            name="fk_pattern_evidence_run_id",
+        ),
+        nullable=False,
+    )
+    video_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey(
+            "videos.video_id",
+            ondelete="CASCADE",
+            name="fk_pattern_evidence_video_id",
+        ),
+        nullable=False,
+    )
+    channel_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    group_name: Mapped[str] = mapped_column(String(16), nullable=False)
+    feature_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    has_feature: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    explanation: Mapped[str | None] = mapped_column(Text, nullable=True)
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class PatternCounterexample(Base):
+    """Counterexample or alternative-explanation row for a hypothesis."""
+
+    __tablename__ = "pattern_counterexamples"
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ("
+            "'control_with_feature','success_without_feature','dominant_channel',"
+            "'topic_dependence','period_dependence','alternative_explanation'"
+            ")",
+            name="ck_pattern_counterexamples_category",
+        ),
+        Index("ix_pattern_counterexamples_hypothesis", "hypothesis_id"),
+        Index("ix_pattern_counterexamples_run_id", "pattern_run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hypothesis_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_hypotheses.id",
+            ondelete="CASCADE",
+            name="fk_pattern_counterexamples_hypothesis_id",
+        ),
+        nullable=False,
+    )
+    pattern_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_runs.id",
+            ondelete="CASCADE",
+            name="fk_pattern_counterexamples_run_id",
+        ),
+        nullable=False,
+    )
+    video_id: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey(
+            "videos.video_id",
+            ondelete="SET NULL",
+            name="fk_pattern_counterexamples_video_id",
+        ),
+        nullable=True,
+    )
+    channel_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    category: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    metrics: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class PatternValidation(Base):
+    """One statistical validation result for a hypothesis version."""
+
+    __tablename__ = "pattern_validations"
+    __table_args__ = (
+        CheckConstraint(
+            "method IN ('matched_controls','exact_test','welch_t','bootstrap',"
+            "'multiple_testing','holdout','sensitivity','channel_independence',"
+            "'early_signal')",
+            name="ck_pattern_validations_method",
+        ),
+        CheckConstraint(
+            "split IN ('discovery','holdout','all')",
+            name="ck_pattern_validations_split",
+        ),
+        Index("ix_pattern_validations_hypothesis", "hypothesis_id"),
+        Index("ix_pattern_validations_run_id", "pattern_run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    hypothesis_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_hypotheses.id",
+            ondelete="CASCADE",
+            name="fk_pattern_validations_hypothesis_id",
+        ),
+        nullable=False,
+    )
+    pattern_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_runs.id",
+            ondelete="CASCADE",
+            name="fk_pattern_validations_run_id",
+        ),
+        nullable=False,
+    )
+    method: Mapped[str] = mapped_column(String(32), nullable=False)
+    split: Mapped[str] = mapped_column(String(16), nullable=False)
+    passed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    statistic_name: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    statistic_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    p_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    adjusted_p_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ci_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ci_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    details: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class PatternSnapshot(Base):
+    """Immutable per-run snapshot of hypothesis state for history/lineage."""
+
+    __tablename__ = "pattern_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "pattern_run_id",
+            "hypothesis_key",
+            name="uq_pattern_snapshots_run_key",
+        ),
+        Index("ix_pattern_snapshots_key_asof", "hypothesis_key", "as_of"),
+        Index("ix_pattern_snapshots_run_id", "pattern_run_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    pattern_run_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_runs.id",
+            ondelete="CASCADE",
+            name="fk_pattern_snapshots_run_id",
+        ),
+        nullable=False,
+    )
+    hypothesis_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey(
+            "pattern_hypotheses.id",
+            ondelete="SET NULL",
+            name="fk_pattern_snapshots_hypothesis_id",
+        ),
+        nullable=True,
+    )
+    hypothesis_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    as_of: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    data_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

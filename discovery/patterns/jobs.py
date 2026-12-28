@@ -314,10 +314,14 @@ class AnalysisJobStore:
             .all()
         )
         recovered = 0
+        stale_leases: list[tuple[int, str]] = []
         for row in expired:
             job_id = int(row["id"])
             attempts = int(row["attempts"] or 0)
             max_attempts = int(row["max_attempts"] or 1)
+            lease_token = row["lease_token"]
+            if isinstance(lease_token, str) and lease_token:
+                stale_leases.append((job_id, lease_token))
             if attempts >= max_attempts:
                 changes: dict[str, object] = {
                     "status": "failed",
@@ -342,6 +346,14 @@ class AnalysisJobStore:
                 }
             self._update(connection, job_id, changes)
             recovered += 1
+        if stale_leases:
+            from discovery.patterns.budget import release_recovered_lease_reservations
+
+            release_recovered_lease_reservations(
+                connection,
+                now=now,
+                stale_leases=stale_leases,
+            )
         return recovered
 
     def recover_expired_leases(self, *, now: datetime | None = None) -> int:
@@ -468,6 +480,39 @@ class AnalysisJobStore:
                 },
             )
 
+    @staticmethod
+    def _completed_changes(timestamp: datetime) -> dict[str, object]:
+        return {
+            "status": "completed",
+            "finished_at": timestamp,
+            "next_attempt_at": None,
+            "lease_owner": None,
+            "lease_token": None,
+            "lease_expires_at": None,
+            "updated_at": timestamp,
+            "last_error": None,
+        }
+
+    def _complete_on_connection(
+        self,
+        connection: Connection,
+        job_id: int,
+        worker_id: str,
+        lease_token: object,
+        timestamp: datetime,
+    ) -> dict[str, object]:
+        row = self._require_live_lease(
+            connection, int(job_id), worker_id, lease_token, timestamp
+        )
+        return self._update_leased(
+            connection,
+            int(job_id),
+            worker_id,
+            str(row["lease_token"]),
+            timestamp,
+            self._completed_changes(timestamp),
+        )
+
     def complete(
         self,
         job_id: int,
@@ -478,26 +523,61 @@ class AnalysisJobStore:
     ) -> dict[str, object]:
         timestamp = self._now(now)
         with self._write_transaction() as connection:
-            row = self._require_live_lease(
+            return self._complete_on_connection(
                 connection, int(job_id), worker_id, lease_token, timestamp
             )
-            return self._update_leased(
+
+    def complete_with_budget(
+        self,
+        job_id: int,
+        worker_id: str,
+        *,
+        lease_token: object,
+        budget_guard,
+        reservation_key: str | None = None,
+        reuse_committed: bool = False,
+        actual_resources: Mapping[str, int] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Commit budget usage and complete the job in one transaction.
+
+        Both updates run on the same SQLite connection inside one
+        ``BEGIN IMMEDIATE`` transaction. If the lease/fencing token is stale
+        or either update fails, the entire transaction rolls back so budget
+        consumption and job completion can never diverge.
+        """
+
+        timestamp = self._now(now)
+        with self._write_transaction() as connection:
+            live_row = self._require_live_lease(
+                connection, int(job_id), worker_id, lease_token, timestamp
+            )
+            if reuse_committed:
+                budget_result = budget_guard.reuse_committed_for_job_on_connection(
+                    connection,
+                    job_id=int(job_id),
+                    now=timestamp,
+                )
+            else:
+                if reservation_key is None:
+                    raise ValueError("reservation_key is required")
+                budget_result = budget_guard.commit_for_job_on_connection(
+                    connection,
+                    job_id=int(job_id),
+                    reservation_key=reservation_key,
+                    actual_resources=actual_resources,
+                    lease_token=lease_token,
+                    now=timestamp,
+                )
+            completed = self._update_leased(
                 connection,
                 int(job_id),
                 worker_id,
-                str(row["lease_token"]),
+                str(live_row["lease_token"]),
                 timestamp,
-                {
-                    "status": "completed",
-                    "finished_at": timestamp,
-                    "next_attempt_at": None,
-                    "lease_owner": None,
-                    "lease_token": None,
-                    "lease_expires_at": None,
-                    "updated_at": timestamp,
-                    "last_error": None,
-                },
+                self._completed_changes(timestamp),
             )
+        return {"job": completed, "budget": budget_result}
 
     def fail(
         self,

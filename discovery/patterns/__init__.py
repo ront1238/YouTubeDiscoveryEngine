@@ -1,10 +1,19 @@
-"""Stage 8 pattern-intelligence foundation (Stage 8.1–8.2)."""
+"""Stage 8 pattern-intelligence foundation (Stage 8.1–8.3)."""
 
 from discovery.patterns.adapters import (
     DisabledVisionAdapter,
     VisionAdapter,
     VisionAdapterError,
     VisionAdapterUnavailable,
+)
+from discovery.patterns.analysis import (
+    PatternAnalysisConfig,
+    PatternAnalysisEngine,
+    PatternAnalysisResult,
+    analyze_patterns,
+    calculate_patterns,
+    detect_patterns,
+    run_pattern_analysis,
 )
 from discovery.patterns.budget import (
     BudgetConflictError,
@@ -37,9 +46,11 @@ from discovery.patterns.handlers import (
     BUILTIN_JOB_TYPES,
     JOB_EXTRACT_METADATA_FEATURES,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
+    JOB_PATTERN_ANALYSIS,
     JOB_THUMBNAIL_FETCH,
     JobExecutionError,
     MetadataFeatureHandler,
+    PatternAnalysisHandler,
     ThumbnailFeatureHandler,
     ThumbnailFetchHandler,
     build_default_handlers,
@@ -79,6 +90,7 @@ __all__ = [
     "FeatureStore",
     "JOB_EXTRACT_METADATA_FEATURES",
     "JOB_EXTRACT_THUMBNAIL_FEATURES",
+    "JOB_PATTERN_ANALYSIS",
     "JOB_STATUSES",
     "JOB_THUMBNAIL_FETCH",
     "JobContext",
@@ -86,6 +98,10 @@ __all__ = [
     "JobLeaseError",
     "JobStateError",
     "MetadataFeatureHandler",
+    "PatternAnalysisConfig",
+    "PatternAnalysisEngine",
+    "PatternAnalysisHandler",
+    "PatternAnalysisResult",
     "ProcessResult",
     "RESERVATION_STATUSES",
     "RESOURCE_NAMES",
@@ -97,6 +113,10 @@ __all__ = [
     "VisionAdapter",
     "VisionAdapterError",
     "VisionAdapterUnavailable",
+    "analyze_patterns",
     "build_default_handlers",
+    "calculate_patterns",
+    "detect_patterns",
     "get_stage8_config",
+    "run_pattern_analysis",
 ]

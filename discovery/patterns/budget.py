@@ -25,7 +25,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Any
@@ -502,6 +502,181 @@ class BudgetGuard:
         assert result is not None
         return result
 
+    @staticmethod
+    def _compute_actual_resources(
+        row: Mapping[str, object],
+        actual_resources: Mapping[str, int] | None,
+    ) -> dict[str, int]:
+        reserved = dict(row["reserved_resources"] or {})
+        if actual_resources is None:
+            return reserved
+        requested_actual = _normalize_resources(
+            actual_resources, allow_zero=True, require_non_empty=False
+        )
+        if not actual_resources and row["status"] != "committed":
+            raise ValueError("actual_resources must not be empty")
+        unknown = set(requested_actual) - set(reserved)
+        if unknown:
+            raise BudgetConflictError(
+                "actual_resources contains resources not reserved: "
+                + ", ".join(sorted(unknown))
+            )
+        return {
+            name: int(requested_actual.get(name, 0)) for name in reserved
+        }
+
+    def _commit_row_on_connection(
+        self,
+        connection: Connection,
+        row: Mapping[str, object],
+        actual: Mapping[str, int],
+        timestamp: datetime,
+    ) -> dict[str, object]:
+        key = str(row["reservation_key"])
+        reserved = dict(row["reserved_resources"] or {})
+        if row["status"] == "committed":
+            if dict(row["actual_resources"] or {}) != dict(actual):
+                raise BudgetConflictError(
+                    "reservation already committed with different actual_resources"
+                )
+            return {"created": False, "reservation": dict(row)}
+        if row["status"] != "active":
+            raise BudgetReservationError(
+                f"reservation {key} is not active (status={row['status']})"
+            )
+        exceeded = {
+            name: {"requested_actual": amount, "reserved": int(reserved[name])}
+            for name, amount in actual.items()
+            if amount > int(reserved[name])
+        }
+        if exceeded:
+            raise BudgetConflictError(
+                "actual_resources exceed reserved resources: "
+                + ", ".join(sorted(exceeded))
+            )
+        updated = connection.execute(
+            update(_RESERVATIONS)
+            .where(
+                _RESERVATIONS.c.id == int(row["id"]),
+                _RESERVATIONS.c.status == "active",
+            )
+            .values(
+                status="committed",
+                actual_resources=dict(actual),
+                updated_at=timestamp,
+                finalized_at=timestamp,
+            )
+        )
+        if int(updated.rowcount or 0) != 1:
+            raise BudgetReservationError(
+                f"reservation {key} is no longer active"
+            )
+        self._insert_event(
+            connection,
+            event_type="committed",
+            reservation_key=key,
+            job_id=row["job_id"],
+            period_key=str(row["period_key"]),
+            resources=dict(actual),
+            details={
+                "reserved": reserved,
+                "released_unused": {
+                    name: int(reserved[name]) - int(actual.get(name, 0))
+                    for name in reserved
+                },
+            },
+            now=timestamp,
+        )
+        updated_row = self._select_by_id(connection, int(row["id"]))
+        assert updated_row is not None
+        return {"created": True, "reservation": updated_row}
+
+    def _commit_job_row_on_connection(
+        self,
+        connection: Connection,
+        *,
+        row: Mapping[str, object],
+        job_id: int,
+        lease_token: str | None,
+        actual_resources: Mapping[str, int] | None,
+        timestamp: datetime,
+    ) -> dict[str, object]:
+        """Commit one logical job at most once across all lease attempts."""
+
+        key = str(row["reservation_key"])
+        if row["job_id"] != job_id:
+            raise BudgetConflictError(
+                "reservation is not bound to the expected job"
+            )
+        existing = (
+            connection.execute(
+                select(_RESERVATIONS)
+                .where(
+                    _RESERVATIONS.c.job_id == job_id,
+                    _RESERVATIONS.c.status == "committed",
+                )
+                .order_by(_RESERVATIONS.c.id.asc())
+                .limit(1)
+            )
+            .mappings()
+            .first()
+        )
+        if existing is not None:
+            existing_dict = dict(existing)
+            if int(existing["id"]) == int(row["id"]):
+                actual = self._compute_actual_resources(row, actual_resources)
+                if dict(existing["actual_resources"] or {}) != actual:
+                    raise BudgetConflictError(
+                        "reservation already committed with different actual_resources"
+                    )
+                return {"created": False, "reservation": existing_dict}
+            released_row: dict[str, object] | None = None
+            if row["status"] == "active":
+                reason = "job budget already committed"
+                updated = connection.execute(
+                    update(_RESERVATIONS)
+                    .where(
+                        _RESERVATIONS.c.id == int(row["id"]),
+                        _RESERVATIONS.c.status == "active",
+                        _RESERVATIONS.c.job_id == job_id,
+                        _RESERVATIONS.c.lease_token == lease_token,
+                    )
+                    .values(
+                        status="released",
+                        updated_at=timestamp,
+                        finalized_at=timestamp,
+                        reason=reason,
+                    )
+                )
+                if int(updated.rowcount or 0) == 1:
+                    self._insert_event(
+                        connection,
+                        event_type="released",
+                        reservation_key=key,
+                        job_id=job_id,
+                        period_key=str(row["period_key"]),
+                        resources=dict(row["reserved_resources"] or {}),
+                        details={
+                            "reason": reason,
+                            "committed_reservation_key": str(
+                                existing["reservation_key"]
+                            ),
+                        },
+                        now=timestamp,
+                    )
+                    released_row = self._select_by_id(
+                        connection, int(row["id"])
+                    )
+            return {
+                "created": False,
+                "reservation": existing_dict,
+                "released_reservation": released_row,
+            }
+        actual = self._compute_actual_resources(row, actual_resources)
+        return self._commit_row_on_connection(
+            connection, row, actual, timestamp
+        )
+
     def commit(
         self,
         reservation_key: str,
@@ -521,76 +696,120 @@ class BudgetGuard:
             if row is None:
                 raise BudgetReservationError(f"reservation {key} does not exist")
             self._check_token(row, token)
-            reserved = dict(row["reserved_resources"] or {})
-            if actual_resources is None:
-                actual = dict(reserved)
-            else:
-                requested_actual = _normalize_resources(
-                    actual_resources, allow_zero=True, require_non_empty=False
+            if row["job_id"] is not None:
+                return self._commit_job_row_on_connection(
+                    connection,
+                    row=row,
+                    job_id=int(row["job_id"]),
+                    lease_token=token,
+                    actual_resources=actual_resources,
+                    timestamp=timestamp,
                 )
-                if not actual_resources and row["status"] != "committed":
-                    raise ValueError("actual_resources must not be empty")
-                unknown = set(requested_actual) - set(reserved)
-                if unknown:
-                    raise BudgetConflictError(
-                        "actual_resources contains resources not reserved: "
-                        + ", ".join(sorted(unknown))
-                    )
-                actual = {
-                    name: int(requested_actual.get(name, 0)) for name in reserved
-                }
-            if row["status"] == "committed":
-                if dict(row["actual_resources"] or {}) != actual:
-                    raise BudgetConflictError(
-                        "reservation already committed with different actual_resources"
-                    )
-                return {"created": False, "reservation": row}
-            if row["status"] != "active":
-                raise BudgetReservationError(
-                    f"reservation {key} is not active (status={row['status']})"
-                )
-            exceeded = {
-                name: {"requested_actual": amount, "reserved": int(reserved[name])}
-                for name, amount in actual.items()
-                if amount > int(reserved[name])
-            }
-            if exceeded:
-                raise BudgetConflictError(
-                    "actual_resources exceed reserved resources: "
-                    + ", ".join(sorted(exceeded))
-                )
-            connection.execute(
-                update(_RESERVATIONS)
+            actual = self._compute_actual_resources(row, actual_resources)
+            return self._commit_row_on_connection(
+                connection, row, actual, timestamp
+            )
+
+    def get_committed_reservation_for_job(
+        self, job_id: int
+    ) -> dict[str, object] | None:
+        """Return an existing committed charge for a logical job, if any."""
+
+        checked_job_id = _validate_job_id(job_id)
+        if checked_job_id is None:
+            raise ValueError("job_id is required")
+        with self.db.session() as session:
+            row = session.scalar(
+                select(Stage8BudgetReservation)
                 .where(
-                    _RESERVATIONS.c.id == int(row["id"]),
-                    _RESERVATIONS.c.status == "active",
+                    Stage8BudgetReservation.job_id == checked_job_id,
+                    Stage8BudgetReservation.status == "committed",
                 )
-                .values(
-                    status="committed",
-                    actual_resources=actual,
-                    updated_at=timestamp,
-                    finalized_at=timestamp,
+                .order_by(Stage8BudgetReservation.id.asc())
+                .limit(1)
+            )
+            if row is None:
+                return None
+            return {
+                column.name: getattr(row, column.name)
+                for column in row.__table__.columns
+            }
+
+    def reuse_committed_for_job_on_connection(
+        self,
+        connection: Connection,
+        *,
+        job_id: int,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Return an existing committed job charge inside a caller transaction."""
+
+        expected_job_id = _validate_job_id(job_id)
+        if expected_job_id is None:
+            raise ValueError("job_id is required")
+        timestamp = self._now(now)
+        self._expire_due(connection, timestamp)
+        existing = (
+            connection.execute(
+                select(_RESERVATIONS)
+                .where(
+                    _RESERVATIONS.c.job_id == expected_job_id,
+                    _RESERVATIONS.c.status == "committed",
                 )
+                .order_by(_RESERVATIONS.c.id.asc())
+                .limit(1)
             )
-            self._insert_event(
-                connection,
-                event_type="committed",
-                reservation_key=key,
-                job_id=row["job_id"],
-                period_key=str(row["period_key"]),
-                resources=actual,
-                details={
-                    "reserved": reserved,
-                    "released_unused": {
-                        name: int(reserved[name]) - int(actual.get(name, 0))
-                        for name in reserved
-                    },
-                },
-                now=timestamp,
+            .mappings()
+            .first()
+        )
+        if existing is None:
+            raise BudgetReservationError(
+                f"job {expected_job_id} has no committed reservation to reuse"
             )
-            updated = self._select_by_id(connection, int(row["id"]))
-            assert updated is not None
-            return {"created": True, "reservation": updated}
+        return {"created": False, "reservation": dict(existing)}
+
+    def commit_for_job_on_connection(
+        self,
+        connection: Connection,
+        *,
+        job_id: int,
+        reservation_key: str,
+        actual_resources: Mapping[str, int] | None = None,
+        lease_token: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, object]:
+        """Commit a job reservation inside a caller-owned transaction.
+
+        The caller must hold ``BEGIN IMMEDIATE`` on ``connection``. The
+        reservation must belong to ``job_id`` and its ``lease_token``. If an
+        earlier attempt already has a committed reservation for this logical
+        job, the current active reservation is released instead of charging
+        the job a second time.
+        """
+
+        expected_job_id = _validate_job_id(job_id)
+        if expected_job_id is None:
+            raise ValueError("job_id is required")
+        key = _validate_key(reservation_key)
+        token = _validate_token(lease_token)
+        timestamp = self._now(now)
+        self._expire_due(connection, timestamp)
+        row = self._select_by_key(connection, key)
+        if row is None:
+            raise BudgetReservationError(f"reservation {key} does not exist")
+        self._check_token(row, token)
+        if row["job_id"] != expected_job_id:
+            raise BudgetConflictError(
+                "reservation is not bound to the expected job"
+            )
+        return self._commit_job_row_on_connection(
+            connection,
+            row=row,
+            job_id=expected_job_id,
+            lease_token=token,
+            actual_resources=actual_resources,
+            timestamp=timestamp,
+        )
 
     def release(
         self,
@@ -911,6 +1130,109 @@ class BudgetGuard:
             ]
 
 
+def release_recovered_lease_reservations(
+    connection: Connection,
+    *,
+    now: datetime,
+    stale_leases: Iterable[tuple[int, str]],
+    reason: str = "lease expired; budget reservation recovered",
+) -> dict[str, object]:
+    """Release active reservations bound to the recovered stale leases.
+
+    The caller must own the active ``BEGIN IMMEDIATE`` transaction on
+    ``connection`` (normally ``AnalysisJobStore._recover_expired``). A
+    reservation is matched by both its ``job_id`` and fencing ``lease_token``;
+    live leases, other jobs/runs, unbound reservations and committed resources
+    are never touched. Repeating the operation is idempotent.
+    """
+
+    timestamp = to_utc(now)
+    text_reason = str(reason).strip()[:1000]
+    seen: set[tuple[int, str]] = set()
+    released_keys: list[str] = []
+    expired_keys: list[str] = []
+
+    for raw_job_id, raw_token in stale_leases:
+        job_id = _validate_job_id(raw_job_id)
+        token = _validate_token(raw_token)
+        if job_id is None or token is None:
+            continue
+        lease = (job_id, token)
+        if lease in seen:
+            continue
+        seen.add(lease)
+        rows = (
+            connection.execute(
+                select(_RESERVATIONS)
+                .where(
+                    _RESERVATIONS.c.status == "active",
+                    _RESERVATIONS.c.job_id == job_id,
+                    _RESERVATIONS.c.lease_token == token,
+                )
+                .order_by(_RESERVATIONS.c.id.asc())
+            )
+            .mappings()
+            .all()
+        )
+        for row in rows:
+            reservation_key = str(row["reservation_key"])
+            row_expires_at = to_utc(row["expires_at"])
+            if row_expires_at <= timestamp:
+                new_status = "expired"
+                event_type = "expired"
+                row_reason = "reservation expired"
+                details: dict[str, object] = {
+                    "expires_at": row_expires_at.isoformat(),
+                    "expired_at": timestamp.isoformat(),
+                    "recovery": "expired_lease",
+                }
+            else:
+                new_status = "released"
+                event_type = "released"
+                row_reason = text_reason
+                details = {
+                    "reason": text_reason,
+                    "recovery": "expired_lease",
+                }
+            updated = connection.execute(
+                update(_RESERVATIONS)
+                .where(
+                    _RESERVATIONS.c.id == int(row["id"]),
+                    _RESERVATIONS.c.status == "active",
+                    _RESERVATIONS.c.job_id == job_id,
+                    _RESERVATIONS.c.lease_token == token,
+                )
+                .values(
+                    status=new_status,
+                    updated_at=timestamp,
+                    finalized_at=timestamp,
+                    reason=row_reason,
+                )
+            )
+            if int(updated.rowcount or 0) != 1:
+                continue
+            BudgetGuard._insert_event(
+                connection,
+                event_type=event_type,
+                reservation_key=reservation_key,
+                job_id=job_id,
+                period_key=str(row["period_key"]),
+                resources=dict(row["reserved_resources"] or {}),
+                details=details,
+                now=timestamp,
+            )
+            if new_status == "expired":
+                expired_keys.append(reservation_key)
+            else:
+                released_keys.append(reservation_key)
+
+    return {
+        "released": released_keys,
+        "expired": expired_keys,
+        "recovered_count": len(released_keys) + len(expired_keys),
+    }
+
+
 __all__ = [
     "BudgetConflictError",
     "BudgetError",
@@ -921,4 +1243,5 @@ __all__ = [
     "RESERVATION_STATUSES",
     "RESOURCE_NAMES",
     "limits_from_config",
+    "release_recovered_lease_reservations",
 ]

@@ -42,6 +42,7 @@ class Stage8Config(BaseSettings):
 
     # Stage 8.2 worker: disabled for automatic/production startup by default;
     # the CLI worker command requires S8_WORKER_ENABLED=true explicitly.
+    auto_enqueue_enabled: bool = True
     worker_enabled: bool = False
     worker_poll_interval_seconds: float = Field(default=1.0, ge=0.05, le=300.0)
     worker_max_concurrency: int = Field(default=1, ge=1, le=16)
@@ -63,6 +64,15 @@ class Stage8Config(BaseSettings):
     # Heavy/GPU/external-vision adapters are not implemented in Stage 8.2 and
     # stay disabled; deterministic local extractors are the safe fallback.
     vision_adapter_enabled: bool = False
+
+    # Stage 8.3 pattern detection performance/statistics limits.
+    pattern_max_videos: int = Field(default=1000, ge=1, le=100_000)
+    pattern_max_analysis_seconds: float = Field(default=30.0, gt=0.0, le=600.0)
+    pattern_bootstrap_iterations: int = Field(default=300, ge=20, le=5000)
+    pattern_random_seed: int = Field(default=42, ge=0, le=2_147_483_647)
+    pattern_min_group_videos: int = Field(default=4, ge=1, le=5000)
+    pattern_min_group_channels: int = Field(default=3, ge=1, le=5000)
+    pattern_success_min_views_per_day: float = Field(default=1000.0, gt=0.0)
 
     @field_validator("thumbnail_storage_dir", mode="before")
     @classmethod

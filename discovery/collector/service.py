@@ -40,6 +40,7 @@ class _RunState:
     had_work: bool = False
     video_cache: dict[str, VideoData | None] = field(default_factory=dict)
     upserted_video_ids: set[str] = field(default_factory=set)
+    stage8_video_ids: set[str] = field(default_factory=set)
     channels_requested: set[str] = field(default_factory=set)
     channels_processed: set[str] = field(default_factory=set)
 
@@ -162,7 +163,41 @@ class Collector:
                 self._set_on_request(None)
             raise
         self._set_on_request(None)
+        self._enqueue_stage8_jobs(state)
         return self._finalize(state)
+
+    def _enqueue_stage8_jobs(self, state: _RunState) -> None:
+        """Enqueue Stage 8 thumbnail/metadata jobs for collected videos.
+
+        This is lightweight SQLite bookkeeping only; no image download or
+        pattern analysis runs here. The worker stays disabled until explicitly
+        started. Unchanged observations/snapshots produce identical dedupe keys.
+        """
+
+        if not state.stage8_video_ids:
+            return
+        try:
+            from discovery.patterns.config import Stage8Config
+            from discovery.patterns.pipeline import Stage8Scheduler
+
+            config = Stage8Config()
+            if not config.auto_enqueue_enabled:
+                return
+            scheduler = Stage8Scheduler(
+                self.repository.db, config, clock=self._clock
+            )
+            for video_id in sorted(state.stage8_video_ids):
+                try:
+                    scheduler.enqueue_collected_video(video_id)
+                except Exception as exc:
+                    state.add_error_message(
+                        f"Stage8 enqueue skipped for {video_id}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+        except Exception as exc:
+            state.add_error_message(
+                f"Stage8 enqueue skipped: {type(exc).__name__}: {exc}"
+            )
 
     @staticmethod
     def _extract_video_id(item: object) -> str | None:
@@ -394,6 +429,7 @@ class Collector:
             for video_id, video in to_upsert:
                 self.repository.upsert_video(video, run_id=state.run_id)
                 state.upserted_video_ids.add(video_id)
+                state.stage8_video_ids.add(video_id)
                 if video_id in existing_ids:
                     state.progress.videos_updated += 1
                 else:
@@ -517,6 +553,7 @@ class Collector:
                     state.progress.items_skipped += 1
                     continue
                 self.repository.upsert_video(video, run_id=state.run_id)
+                state.stage8_video_ids.add(video_id)
                 state.progress.videos_updated += 1
                 state.had_work = True
         return False

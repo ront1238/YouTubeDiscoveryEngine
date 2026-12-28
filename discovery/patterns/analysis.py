@@ -1821,6 +1821,18 @@ class PatternAnalysisEngine:
             ).all()
             return [_row_dict(row) for row in rows]
 
+    def get_latest_completed_run(self) -> dict[str, object] | None:
+        """Return the newest ``completed`` run without loading older history."""
+
+        with self.db.session() as session:
+            row = session.scalars(
+                select(PatternRun)
+                .where(PatternRun.status == "completed")
+                .order_by(PatternRun.id.desc())
+                .limit(1)
+            ).first()
+            return None if row is None else _row_dict(row)
+
     def list_hypotheses(
         self,
         *,

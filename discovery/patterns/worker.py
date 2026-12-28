@@ -77,11 +77,13 @@ class JobContext:
         job: Mapping[str, object],
         lease_token: str,
         reservation_key: str,
+        committed_reused: bool = False,
     ) -> None:
         self.worker = worker
         self.job = dict(job)
         self.lease_token = lease_token
         self.reservation_key = reservation_key
+        self.committed_reused = committed_reused
         self.usage: dict[str, int] | None = None
         self.lost_reason: str | None = None
         self._lost_lock = threading.Lock()
@@ -227,6 +229,8 @@ class Stage8Worker:
         reason: str,
         now: datetime,
     ) -> None:
+        if getattr(context, "committed_reused", False):
+            return
         try:
             self.budget.release(
                 context.reservation_key,
@@ -270,12 +274,13 @@ class Stage8Worker:
                         lease_seconds=self.config.job_lease_seconds,
                         now=now,
                     )
-                    self.budget.renew(
-                        context.reservation_key,
-                        ttl_seconds=self.config.budget_reservation_ttl_seconds,
-                        lease_token=token,
-                        now=now,
-                    )
+                    if not context.committed_reused:
+                        self.budget.renew(
+                            context.reservation_key,
+                            ttl_seconds=self.config.budget_reservation_ttl_seconds,
+                            lease_token=token,
+                            now=now,
+                        )
                 except Exception as exc:
                     context.mark_lost(f"heartbeat failed: {type(exc).__name__}: {exc}")
                     self._log(
@@ -381,7 +386,6 @@ class Stage8Worker:
                 f"handler for job_type={job_type} is not callable",
                 retryable=False,
             )
-        reservation_key = self._reservation_key(job, token)
         try:
             if hasattr(handler, "reserve_resources"):
                 resources = handler.reserve_resources(job)
@@ -397,40 +401,50 @@ class Stage8Worker:
                 f"invalid budget request: {exc}",
                 retryable=False,
             )
-        now = self._now()
-        try:
-            self.budget.reserve(
-                reservation_key,
-                resources,
-                job_id=job_id,
-                lease_token=token,
-                ttl_seconds=self.config.budget_reservation_ttl_seconds,
-                now=now,
-            )
-        except BudgetExceeded as exc:
-            self._log(f"job {job_id}: budget denied: {exc}")
-            return self._fail_job(
-                job_id,
-                owner,
-                token,
-                f"budget denied: {exc}",
-                retryable=True,
-                budget_denied=True,
-            )
-        except (BudgetError, ValueError) as exc:
-            return self._fail_job(
-                job_id,
-                owner,
-                token,
-                f"budget reservation error: {exc}",
-                retryable=False,
-            )
+        existing_committed = self.budget.get_committed_reservation_for_job(job_id)
+        committed_reused = existing_committed is not None
+        if committed_reused:
+            # A previous attempt already committed this logical job's budget
+            # (for example legacy pre-atomic state). Reuse that charge without
+            # reserving or consuming any additional budget.
+            reservation_key = str(existing_committed["reservation_key"])
+        else:
+            reservation_key = self._reservation_key(job, token)
+            now = self._now()
+            try:
+                self.budget.reserve(
+                    reservation_key,
+                    resources,
+                    job_id=job_id,
+                    lease_token=token,
+                    ttl_seconds=self.config.budget_reservation_ttl_seconds,
+                    now=now,
+                )
+            except BudgetExceeded as exc:
+                self._log(f"job {job_id}: budget denied: {exc}")
+                return self._fail_job(
+                    job_id,
+                    owner,
+                    token,
+                    f"budget denied: {exc}",
+                    retryable=True,
+                    budget_denied=True,
+                )
+            except (BudgetError, ValueError) as exc:
+                return self._fail_job(
+                    job_id,
+                    owner,
+                    token,
+                    f"budget reservation error: {exc}",
+                    retryable=False,
+                )
 
         context = JobContext(
             worker=self,
             job=job,
             lease_token=token,
             reservation_key=reservation_key,
+            committed_reused=committed_reused,
         )
         self._start_heartbeat(context, owner)
         outcome: dict[str, object] | None = None
@@ -491,15 +505,27 @@ class Stage8Worker:
                 retryable=retryable,
             )
 
-        # Handler succeeded. Refuse to commit budget/complete if the fencing
-        # token is no longer the live attempt (stale worker after lease expiry
-        # or reclaim). Commit actual usage first, then complete the job.
+        # Handler succeeded. Budget commit and job completion happen in one
+        # SQLite transaction guarded by the live lease/fencing token. If the
+        # lease is stale or anything fails, both changes roll back together.
         commit_now = self._now()
-        if not self._lease_is_live(job_id, owner, token, commit_now):
+        try:
+            finalized = self.job_store.complete_with_budget(
+                job_id,
+                owner,
+                lease_token=token,
+                budget_guard=self.budget,
+                reservation_key=None if context.committed_reused else reservation_key,
+                reuse_committed=context.committed_reused,
+                actual_resources=context.usage,
+                now=commit_now,
+            )
+        except JobLeaseError as exc:
+            self._log(f"job {job_id}: lease lost before completion: {exc}")
             self._release_budget(
                 context,
-                reason="lease lost before budget commit",
-                now=commit_now,
+                reason="lease lost before completion",
+                now=self._now(),
             )
             job_row = self.job_store.get_job(job_id)
             return ProcessResult(
@@ -507,16 +533,9 @@ class Stage8Worker:
                 job_type=job_type,
                 status="lease_lost",
                 outcome=outcome,
-                error="lease token/ownership is no longer live before commit",
+                error=str(exc),
                 lease_lost=True,
                 job=job_row,
-            )
-        try:
-            self.budget.commit(
-                reservation_key,
-                actual_resources=context.usage,
-                lease_token=token,
-                now=commit_now,
             )
         except (BudgetError, ValueError) as exc:
             self._log(f"job {job_id}: budget commit failed: {exc}")
@@ -532,25 +551,7 @@ class Stage8Worker:
                 f"budget commit failed: {exc}",
                 retryable=True,
             )
-        try:
-            completed = self.job_store.complete(
-                job_id,
-                owner,
-                lease_token=token,
-                now=self._now(),
-            )
-        except JobLeaseError as exc:
-            self._log(f"job {job_id}: lease lost before completion: {exc}")
-            job_row = self.job_store.get_job(job_id)
-            return ProcessResult(
-                job_id=job_id,
-                job_type=job_type,
-                status="lease_lost",
-                outcome=outcome,
-                error=str(exc),
-                lease_lost=True,
-                job=job_row,
-            )
+        completed = finalized["job"]
         return ProcessResult(
             job_id=job_id,
             job_type=job_type,
