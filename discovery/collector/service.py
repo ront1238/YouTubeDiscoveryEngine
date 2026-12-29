@@ -41,6 +41,7 @@ class _RunState:
     video_cache: dict[str, VideoData | None] = field(default_factory=dict)
     upserted_video_ids: set[str] = field(default_factory=set)
     stage8_video_ids: set[str] = field(default_factory=set)
+    stage8_channel_ids: set[str] = field(default_factory=set)
     channels_requested: set[str] = field(default_factory=set)
     channels_processed: set[str] = field(default_factory=set)
 
@@ -174,7 +175,7 @@ class Collector:
         started. Unchanged observations/snapshots produce identical dedupe keys.
         """
 
-        if not state.stage8_video_ids:
+        if not state.stage8_video_ids and not state.stage8_channel_ids:
             return
         try:
             from discovery.patterns.config import Stage8Config
@@ -192,6 +193,14 @@ class Collector:
                 except Exception as exc:
                     state.add_error_message(
                         f"Stage8 enqueue skipped for {video_id}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            for channel_id in sorted(state.stage8_channel_ids):
+                try:
+                    scheduler.enqueue_collected_channel(channel_id)
+                except Exception as exc:
+                    state.add_error_message(
+                        f"Stage8 channel enqueue skipped for {channel_id}: "
                         f"{type(exc).__name__}: {exc}"
                     )
         except Exception as exc:
@@ -476,6 +485,7 @@ class Collector:
                     state.progress.items_skipped += 1
                     continue
                 self.repository.upsert_channel(channel, run_id=state.run_id)
+                state.stage8_channel_ids.add(channel_id)
                 if channel_id not in state.channels_processed:
                     state.channels_processed.add(channel_id)
                     state.progress.channels_processed += 1

@@ -14,6 +14,7 @@ from datetime import datetime
 from sqlalchemy import select
 
 from discovery.database.models import (
+    ChannelVisualMetadata,
     Video,
     VideoMetadataSnapshot,
     VideoThumbnailObservation,
@@ -22,6 +23,8 @@ from discovery.patterns.config import Stage8Config
 from discovery.patterns.dataset import PatternAnalysisConfig, canonical_json
 from discovery.patterns.extractors import ExtractionVersions
 from discovery.patterns.handlers import (
+    JOB_CHANNEL_IMAGE_FETCH,
+    JOB_EXTRACT_CHANNEL_VISUAL_FEATURES,
     JOB_EXTRACT_METADATA_FEATURES,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
     JOB_PATTERN_ANALYSIS,
@@ -378,6 +381,87 @@ class Stage8Scheduler:
             "thumbnail_jobs": thumbnail_jobs,
             "metadata_job": metadata_job,
             "missing_variants": missing_variants,
+        }
+
+    def enqueue_channel_image_fetch(
+        self,
+        channel_id: str,
+        *,
+        image_kind: str,
+        source_url: str,
+        observed_at: datetime | None = None,
+        priority: int = 0,
+    ) -> dict[str, object]:
+        if not isinstance(channel_id, str) or not channel_id.strip():
+            raise ValueError("channel_id must be a non-empty string")
+        kind = str(image_kind).strip().lower()
+        if kind not in {"avatar", "banner"}:
+            raise ValueError("image_kind must be 'avatar' or 'banner'")
+        if not isinstance(source_url, str) or not source_url.strip():
+            raise ValueError("source_url must be a non-empty string")
+        token = hashlib.sha256(source_url.strip().encode("utf-8")).hexdigest()[:16]
+        payload: dict[str, object] = {
+            "channel_id": channel_id.strip(),
+            "image_kind": kind,
+            "source_url": source_url.strip(),
+        }
+        if observed_at is not None:
+            payload["observed_at"] = _iso(observed_at)
+        result = self.job_store.enqueue(
+            job_type=JOB_CHANNEL_IMAGE_FETCH,
+            dedupe_key=_fit_key(f"channelfetch:{channel_id.strip()}:{kind}:{token}"),
+            payload=payload,
+            priority=priority,
+        )
+        return {"kind": "channel_image_fetch", **result}
+
+    def enqueue_collected_channel(
+        self, channel_id: str, *, priority: int = 0
+    ) -> dict[str, object]:
+        if not isinstance(channel_id, str) or not channel_id.strip():
+            raise ValueError("channel_id must be a non-empty string")
+        channel_id = channel_id.strip()
+        now = to_utc(self._clock())
+        with self.db.session() as session:
+            snapshot = session.scalars(
+                select(ChannelVisualMetadata)
+                .where(
+                    ChannelVisualMetadata.channel_id == channel_id,
+                    ChannelVisualMetadata.captured_at <= now,
+                )
+                .order_by(
+                    ChannelVisualMetadata.captured_at.desc(),
+                    ChannelVisualMetadata.id.desc(),
+                )
+                .limit(1)
+            ).first()
+            if snapshot is None:
+                return {"channel_id": channel_id, "avatar_job": None, "banner_job": None}
+            thumbnails = snapshot.avatar_urls if isinstance(snapshot.avatar_urls, dict) else {}
+            avatar_url = None
+            for variant in ("high", "medium", "default"):
+                entry = thumbnails.get(variant)
+                if isinstance(entry, dict) and isinstance(entry.get("url"), str):
+                    avatar_url = entry["url"]
+                    break
+            banner_url = snapshot.banner_url if isinstance(snapshot.banner_url, str) else None
+            observed_at = to_utc(snapshot.captured_at)
+        avatar_job = None
+        banner_job = None
+        if avatar_url:
+            avatar_job = self.enqueue_channel_image_fetch(
+                channel_id, image_kind="avatar", source_url=avatar_url,
+                observed_at=observed_at, priority=priority,
+            )
+        if banner_url:
+            banner_job = self.enqueue_channel_image_fetch(
+                channel_id, image_kind="banner", source_url=banner_url,
+                observed_at=observed_at, priority=priority,
+            )
+        return {
+            "channel_id": channel_id,
+            "avatar_job": avatar_job,
+            "banner_job": banner_job,
         }
 
     def enqueue_pattern_analysis(

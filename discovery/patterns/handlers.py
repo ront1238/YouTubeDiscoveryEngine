@@ -16,8 +16,19 @@ from typing import Any
 
 from sqlalchemy import select
 
-from discovery.database.models import Video, VideoMetadataSnapshot, VideoThumbnailObservation
+from discovery.database.models import (
+    ChannelImageObservation,
+    Video,
+    VideoMetadataSnapshot,
+    VideoThumbnailObservation,
+)
 from discovery.patterns.analysis import PatternAnalysisEngine
+from discovery.patterns.channel_visuals import (
+    CHANNEL_IMAGE_KINDS,
+    ChannelImageFetcher,
+    ChannelImageStore,
+    ChannelVisualFeatureExtractor,
+)
 from discovery.patterns.config import Stage8Config
 from discovery.patterns.dataset import PatternAnalysisConfig
 from discovery.patterns.extractors import (
@@ -51,11 +62,15 @@ JOB_THUMBNAIL_FETCH = "thumbnail_fetch"
 JOB_EXTRACT_THUMBNAIL_FEATURES = "extract_thumbnail_features"
 JOB_EXTRACT_METADATA_FEATURES = "extract_metadata_features"
 JOB_PATTERN_ANALYSIS = "pattern_analysis"
+JOB_CHANNEL_IMAGE_FETCH = "channel_image_fetch"
+JOB_EXTRACT_CHANNEL_VISUAL_FEATURES = "extract_channel_visual_features"
 BUILTIN_JOB_TYPES = (
     JOB_THUMBNAIL_FETCH,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
     JOB_EXTRACT_METADATA_FEATURES,
     JOB_PATTERN_ANALYSIS,
+    JOB_CHANNEL_IMAGE_FETCH,
+    JOB_EXTRACT_CHANNEL_VISUAL_FEATURES,
 )
 _RETRYABLE_OBSERVATION_STATUSES = frozenset({MISSING, NETWORK_ERROR, HTTP_ERROR})
 _VARIANT_RE = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -436,6 +451,141 @@ class MetadataFeatureHandler:
         return outcome.as_dict()
 
 
+class ChannelImageFetchHandler:
+    """Fetch and store a channel avatar or banner using Budget-guarded IO."""
+
+    job_type = JOB_CHANNEL_IMAGE_FETCH
+
+    def __init__(
+        self,
+        database,
+        config: Stage8Config,
+        *,
+        job_store: AnalysisJobStore | None = None,
+        store_factory: Callable[[], ChannelImageStore] | None = None,
+        clock: Callable[[], datetime] = utc_now,
+        feature_set_key: str | None = None,
+    ) -> None:
+        self.db = database
+        self.config = config
+        self.job_store = job_store or _make_job_store(database, config, clock)
+        self._store_factory = store_factory
+        self._clock = clock
+        self.feature_set_key = feature_set_key or ExtractionVersions().feature_set_key()
+
+    def reserve_resources(self, job: Mapping[str, object]) -> dict[str, int]:
+        return {"tasks": 1, "image_fetches": 1}
+
+    def handle(self, job: Mapping[str, object], context: object) -> dict[str, object]:
+        payload = _payload(job)
+        channel_id = payload.get("channel_id")
+        if not isinstance(channel_id, str) or not channel_id.strip():
+            raise JobExecutionError("job payload requires a non-empty channel_id", retryable=False, code="invalid_payload")
+        channel_id = channel_id.strip()
+        kind = str(payload.get("image_kind") or "avatar").strip().lower()
+        if kind not in CHANNEL_IMAGE_KINDS:
+            raise JobExecutionError("image_kind must be avatar or banner", retryable=False, code="invalid_payload")
+        source_url = payload.get("source_url")
+        if not isinstance(source_url, str) or not source_url.strip():
+            raise JobExecutionError("source_url is required", retryable=False, code="invalid_payload")
+        observed_at = _optional_timestamp(payload, "observed_at")
+        store = (
+            self._store_factory()
+            if self._store_factory is not None
+            else ChannelImageStore(self.db, self.config, clock=self._clock)
+        )
+        try:
+            observation = store.observe(
+                channel_id, source_url.strip(), kind=kind, observed_at=observed_at
+            )
+        except LookupError as exc:
+            raise JobExecutionError(str(exc), retryable=False, code="lookup_error") from exc
+        except (ThumbnailStorageError, OSError) as exc:
+            raise JobExecutionError(f"channel image storage error: {exc}", retryable=True, code="channel_image_storage_error") from exc
+        finally:
+            close = getattr(getattr(store, "fetcher", None), "close", None)
+            if callable(close) and self._store_factory is None:
+                close()
+        status = str(observation.get("status") or "")
+        if status in {AVAILABLE, NOT_MODIFIED}:
+            observation_id = int(observation["id"])
+            feature_job = self.job_store.enqueue(
+                job_type=JOB_EXTRACT_CHANNEL_VISUAL_FEATURES,
+                dedupe_key=(
+                    f"chfeat:{channel_id}:{kind}:{observation_id}:{self.feature_set_key}"
+                )[:128],
+                payload={
+                    "channel_id": channel_id,
+                    "observation_id": observation_id,
+                    "image_kind": kind,
+                },
+                priority=int(job.get("priority") or 0),
+            )
+            return {
+                "status": status,
+                "observation_id": observation_id,
+                "asset_sha256": observation.get("asset_sha256"),
+                "image_kind": kind,
+                "feature_job_id": int(feature_job["job"]["id"]),
+            }
+        retryable = status in _RETRYABLE_OBSERVATION_STATUSES
+        raise JobExecutionError(
+            f"channel image fetch recorded {status}" + (f" (HTTP {observation.get('http_status')})" if observation.get("http_status") else ""),
+            retryable=retryable,
+            code=f"channel_image_{status}",
+        )
+
+
+class ChannelVisualFeatureHandler:
+    """Extract local visual descriptors for a stored channel image observation."""
+
+    job_type = JOB_EXTRACT_CHANNEL_VISUAL_FEATURES
+
+    def __init__(
+        self,
+        database,
+        config: Stage8Config,
+        *,
+        extractor_factory: Callable[[], ChannelVisualFeatureExtractor] | None = None,
+        clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.db = database
+        self.config = config
+        self._extractor_factory = extractor_factory
+        self._clock = clock
+
+    def reserve_resources(self, job: Mapping[str, object]) -> dict[str, int]:
+        return {"tasks": 1, "image_decodes": 1}
+
+    def handle(self, job: Mapping[str, object], context: object) -> dict[str, object]:
+        payload = _payload(job)
+        channel_id = payload.get("channel_id")
+        if not isinstance(channel_id, str) or not channel_id.strip():
+            raise JobExecutionError("channel_id is required", retryable=False, code="invalid_payload")
+        observation_id = _optional_positive_int(payload, "observation_id")
+        if observation_id is None:
+            raise JobExecutionError("observation_id is required", retryable=False, code="invalid_payload")
+        extracted_at = _optional_timestamp(payload, "extracted_at")
+        raise_if_lost = getattr(context, "raise_if_lease_lost", None)
+        if callable(raise_if_lost):
+            raise_if_lost()
+        extractor = (
+            self._extractor_factory()
+            if self._extractor_factory is not None
+            else ChannelVisualFeatureExtractor(self.db, self.config, clock=self._clock)
+        )
+        try:
+            return extractor.extract(
+                channel_id.strip(), observation_id, extracted_at=extracted_at
+            )
+        except LookupError as exc:
+            raise JobExecutionError(str(exc), retryable=False, code="lookup_error") from exc
+        except ValueError as exc:
+            raise JobExecutionError(str(exc), retryable=False, code="invalid_payload") from exc
+        except OSError as exc:
+            raise JobExecutionError(str(exc), retryable=True, code="channel_image_read_error") from exc
+
+
 class PatternAnalysisHandler:
     """Run deterministic Stage 8.3 pattern analysis as a durable job."""
 
@@ -545,6 +695,7 @@ def build_default_handlers(
     job_store: AnalysisJobStore | None = None,
     clock: Callable[[], datetime] = utc_now,
     thumbnail_store_factory: Callable[[], ThumbnailStore] | None = None,
+    channel_store_factory: Callable[[], ChannelImageStore] | None = None,
     extraction_service_factory: Callable[[], FeatureExtractionService] | None = None,
     pattern_engine_factory: Callable[
         [object, Stage8Config, Callable[[], datetime]], object
@@ -580,11 +731,28 @@ def build_default_handlers(
             clock=clock,
             engine_factory=pattern_engine_factory,
         ),
+        JOB_CHANNEL_IMAGE_FETCH: ChannelImageFetchHandler(
+            database,
+            config,
+            job_store=store,
+            store_factory=channel_store_factory,
+            clock=clock,
+            feature_set_key=feature_set_key,
+        ),
+        JOB_EXTRACT_CHANNEL_VISUAL_FEATURES: ChannelVisualFeatureHandler(
+            database,
+            config,
+            clock=clock,
+        ),
     }
 
 
 __all__ = [
     "BUILTIN_JOB_TYPES",
+    "ChannelImageFetchHandler",
+    "ChannelVisualFeatureHandler",
+    "JOB_CHANNEL_IMAGE_FETCH",
+    "JOB_EXTRACT_CHANNEL_VISUAL_FEATURES",
     "JOB_EXTRACT_METADATA_FEATURES",
     "JOB_EXTRACT_THUMBNAIL_FEATURES",
     "JOB_PATTERN_ANALYSIS",

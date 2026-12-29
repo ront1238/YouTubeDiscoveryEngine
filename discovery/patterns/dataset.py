@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from discovery.database.models import (
+    ChannelFeatureRecord,
     ChannelSnapshot,
     Video,
     VideoFeatureRecord,
@@ -34,7 +35,9 @@ from discovery.database.models import (
     VideoSnapshot,
 )
 from discovery.patterns.config import Stage8Config
+from discovery.patterns.content import content_metadata_signals
 from discovery.patterns.extractors import compute_text_stats
+from discovery.patterns.visual import derive_channel_features
 from discovery.timeutils import to_utc, utc_now
 
 COMPARABLE_FORMATS = frozenset({"short_candidate", "long_form"})
@@ -152,6 +155,116 @@ FEATURE_DEFINITIONS: dict[str, dict[str, object]] = {
         "kind": "categorical",
         "definition": "image_perceptual_hash result hash_hex (exact 64-bit dHash)",
     },
+    # Richer local visual descriptors (derived from image_color_stats result).
+    "thumbnail_centered_focus": {
+        "kind": "boolean",
+        "definition": "visual composition_focus == center",
+    },
+    "thumbnail_rule_of_thirds_focus": {
+        "kind": "boolean",
+        "definition": "visual composition_focus == rule_of_thirds",
+    },
+    "thumbnail_high_edge_density": {
+        "kind": "boolean",
+        "definition": "visual edge_density >= 0.22",
+        "threshold": 0.22,
+    },
+    "thumbnail_high_colorfulness": {
+        "kind": "boolean",
+        "definition": "Hasler-Suesstrunk colorfulness >= 40",
+        "threshold": 40.0,
+    },
+    "thumbnail_person_region": {
+        "kind": "boolean",
+        "definition": "broad skin-tone pixel share >= 0.05 (heuristic, not identity recognition)",
+        "threshold": 0.05,
+    },
+    "thumbnail_person_centered": {
+        "kind": "boolean",
+        "definition": "skin_zone == center (heuristic)",
+    },
+    "thumbnail_warm_palette": {
+        "kind": "boolean",
+        "definition": "dominant hue family is warm (red/orange/yellow/magenta)",
+    },
+    "thumbnail_cool_palette": {
+        "kind": "boolean",
+        "definition": "dominant hue family is cool (green/cyan/blue/purple)",
+    },
+    "thumbnail_balanced_composition": {
+        "kind": "boolean",
+        "definition": "visual composition_focus == balanced",
+    },
+    "colorfulness": {"kind": "numeric", "definition": "visual colorfulness"},
+    "edge_density": {"kind": "numeric", "definition": "visual edge_density"},
+    "center_salience": {"kind": "numeric", "definition": "visual center_salience"},
+    "skin_tone_share": {"kind": "numeric", "definition": "visual skin_tone_share (heuristic)"},
+    "center_edge_density": {"kind": "numeric", "definition": "visual center_edge_density"},
+    "left_edge_density": {"kind": "numeric", "definition": "visual left_edge_density"},
+    "right_edge_density": {"kind": "numeric", "definition": "visual right_edge_density"},
+    "visual_style_cluster": {
+        "kind": "categorical",
+        "definition": "combined palette/layout/edge visual style cluster (not image identity)",
+    },
+    "dominant_hue_family": {
+        "kind": "categorical",
+        "definition": "visual dominant_hue_family",
+    },
+    # Channel branding visual features.
+    "channel_avatar_style_cluster": {
+        "kind": "categorical",
+        "definition": "channel avatar visual style cluster",
+    },
+    "channel_banner_style_cluster": {
+        "kind": "categorical",
+        "definition": "channel banner visual style cluster",
+    },
+    "channel_avatar_bright": {"kind": "boolean", "definition": "avatar luma_label == bright"},
+    "channel_avatar_high_contrast": {"kind": "boolean", "definition": "avatar contrast_label == high"},
+    "channel_avatar_high_saturation": {"kind": "boolean", "definition": "avatar saturation_label == high"},
+    "channel_avatar_centered_focus": {"kind": "boolean", "definition": "avatar composition_focus == center"},
+    "channel_avatar_warm_palette": {"kind": "boolean", "definition": "avatar warm hue family"},
+    "channel_avatar_colorful": {"kind": "boolean", "definition": "avatar colorfulness >= 40"},
+    "channel_avatar_person_region": {"kind": "boolean", "definition": "avatar skin-tone region heuristic >= 0.05"},
+    "channel_banner_bright": {"kind": "boolean", "definition": "banner luma_label == bright"},
+    "channel_banner_high_contrast": {"kind": "boolean", "definition": "banner contrast_label == high"},
+    "channel_banner_high_saturation": {"kind": "boolean", "definition": "banner saturation_label == high"},
+    "channel_banner_centered_focus": {"kind": "boolean", "definition": "banner composition_focus == center"},
+    "channel_banner_warm_palette": {"kind": "boolean", "definition": "banner warm hue family"},
+    "channel_banner_colorful": {"kind": "boolean", "definition": "banner colorfulness >= 40"},
+    "channel_banner_person_region": {"kind": "boolean", "definition": "banner skin-tone region heuristic >= 0.05"},
+    "channel_branding_hue_consistent": {
+        "kind": "boolean",
+        "definition": "avatar and banner share the same dominant hue family",
+    },
+    # Metadata/text content signals (available without transcript).
+    "title_question_hook": {"kind": "boolean", "definition": "title contains '?' or starts with a question word"},
+    "title_curiosity_gap": {"kind": "boolean", "definition": "title contains curiosity-gap lexical markers"},
+    "title_conflict": {"kind": "boolean", "definition": "title contains contrast/conflict markers"},
+    "title_emotional_trigger": {"kind": "boolean", "definition": "title contains emotional lexical markers"},
+    "title_how_to": {"kind": "boolean", "definition": "title starts with how-to phrase"},
+    "title_list_format": {"kind": "boolean", "definition": "title uses list/top numbering format"},
+    "title_personal_address": {"kind": "boolean", "definition": "title addresses the viewer directly"},
+    "title_superlative": {"kind": "boolean", "definition": "title contains superlative/absolute wording"},
+    "description_has_timestamps": {"kind": "boolean", "definition": "description contains chapter timestamps"},
+    "description_has_links": {"kind": "boolean", "definition": "description contains URLs"},
+    "description_has_hashtags": {"kind": "boolean", "definition": "description contains hashtags"},
+    "description_has_cta": {"kind": "boolean", "definition": "description contains call-to-action markers"},
+    "description_curiosity_cues": {"kind": "boolean", "definition": "description contains curiosity lexical markers"},
+    # Optional transcript signals (only produced when a transcript exists).
+    "transcript_opens_with_question": {"kind": "boolean", "definition": "transcript opening contains a question"},
+    "transcript_hook_curiosity": {"kind": "boolean", "definition": "transcript opening contains curiosity markers"},
+    "transcript_hook_direct_address": {"kind": "boolean", "definition": "transcript opening addresses viewer",},
+    "transcript_has_conflict_markers": {"kind": "boolean", "definition": "transcript contains conflict/contrast markers"},
+    "transcript_has_emotional_markers": {"kind": "boolean", "definition": "transcript contains emotional lexical markers"},
+    "transcript_has_resolution_near_end": {"kind": "boolean", "definition": "transcript tail contains resolution markers"},
+    "transcript_uses_first_person": {"kind": "boolean", "definition": "transcript uses first-person markers"},
+    "transcript_uses_direct_address": {"kind": "boolean", "definition": "transcript addresses viewer directly"},
+    "transcript_has_cta": {"kind": "boolean", "definition": "transcript contains call-to-action markers"},
+    "transcript_question_density": {"kind": "numeric", "definition": "transcript question marks per 1000 words"},
+    "transcript_word_count": {"kind": "numeric", "definition": "transcript word count"},
+    "transcript_hook_words": {"kind": "numeric", "definition": "words in transcript segments within first 30 seconds"},
+    "transcript_hook_speech_rate_wpm": {"kind": "numeric", "definition": "opening 30s speech rate words per minute"},
 }
 
 BOOLEAN_FEATURES = tuple(
@@ -159,6 +272,13 @@ BOOLEAN_FEATURES = tuple(
 )
 NUMERIC_FEATURES = tuple(
     name for name, meta in FEATURE_DEFINITIONS.items() if meta["kind"] == "numeric"
+)
+CATEGORICAL_CANDIDATE_FEATURES = (
+    "thumbnail_phash",
+    "visual_style_cluster",
+    "dominant_hue_family",
+    "channel_avatar_style_cluster",
+    "channel_banner_style_cluster",
 )
 
 
@@ -191,6 +311,7 @@ class PatternAnalysisConfig:
         "max_candidates",
         "max_evidence_items",
         "max_counterexamples",
+        "min_niche_count",
     )
 
     def __init__(
@@ -221,6 +342,7 @@ class PatternAnalysisConfig:
         max_candidates: int = 250,
         max_evidence_items: int = 5,
         max_counterexamples: int = 3,
+        min_niche_count: int = 2,
     ) -> None:
         self.algorithm_version = str(algorithm_version)
         self.min_snapshots = int(min_snapshots)
@@ -247,6 +369,7 @@ class PatternAnalysisConfig:
         self.max_candidates = int(max_candidates)
         self.max_evidence_items = int(max_evidence_items)
         self.max_counterexamples = int(max_counterexamples)
+        self.min_niche_count = int(min_niche_count)
         self._validate()
 
     def _validate(self) -> None:
@@ -271,6 +394,7 @@ class PatternAnalysisConfig:
             "max_candidates",
             "max_evidence_items",
             "max_counterexamples",
+            "min_niche_count",
         ):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -296,6 +420,7 @@ class PatternAnalysisConfig:
             "random_seed": config.pattern_random_seed,
             "min_group_videos": config.pattern_min_group_videos,
             "min_group_channels": config.pattern_min_group_channels,
+            "min_niche_count": config.pattern_min_niche_count,
             "success_min_views_per_day": config.pattern_success_min_views_per_day,
         }
         values.update(overrides)
@@ -341,6 +466,16 @@ def age_bucket(age_days: float) -> str:
     return "365d+"
 
 
+def observation_count_bucket(count: int) -> str:
+    if count <= 2:
+        return "2"
+    if count <= 4:
+        return "3-4"
+    if count <= 9:
+        return "5-9"
+    return "10+"
+
+
 def channel_size_bucket(subscribers: int | None) -> str:
     if subscribers is None:
         return "unknown"
@@ -368,6 +503,7 @@ class DatasetSample:
     age_bucket: str
     format: str
     topic_bucket: str
+    language: str
     channel_size_bucket: str
     period_bucket: str
     published_at: datetime
@@ -390,6 +526,7 @@ class DatasetSample:
             "age_days": _round(self.age_days, 3),
             "format": self.format,
             "topic_bucket": self.topic_bucket,
+            "language": self.language,
             "channel_size_bucket": self.channel_size_bucket,
             "period_bucket": self.period_bucket,
             "metadata_snapshot_id": self.metadata_snapshot_id,
@@ -530,6 +667,7 @@ class PatternDatasetBuilder:
         snapshots_by_video: dict[str, list[VideoSnapshot]] = {}
         features_by_video: dict[str, dict[str, VideoFeatureRecord]] = {}
         channel_latest: dict[str, ChannelSnapshot] = {}
+        channel_branding: dict[tuple[str, str], dict[str, object]] = {}
 
         with self.db.session() as session:
             for chunk_start in range(0, len(selected_ids), 400):
@@ -613,6 +751,27 @@ class PatternDatasetBuilder:
                 ).all()
                 for row in rows:
                     channel_latest[row.channel_id] = row
+                branding_rows = session.scalars(
+                    select(ChannelFeatureRecord)
+                    .where(
+                        ChannelFeatureRecord.channel_id.in_(chunk),
+                        ChannelFeatureRecord.extracted_at <= as_of_utc,
+                        ChannelFeatureRecord.strict_as_of_eligible.is_(True),
+                        ChannelFeatureRecord.input_as_of.is_not(None),
+                        ChannelFeatureRecord.input_as_of <= as_of_utc,
+                    )
+                    .order_by(
+                        ChannelFeatureRecord.channel_id.asc(),
+                        ChannelFeatureRecord.image_kind.asc(),
+                        ChannelFeatureRecord.extracted_at.asc(),
+                        ChannelFeatureRecord.id.asc(),
+                    )
+                ).all()
+                for row in branding_rows:
+                    channel_branding[(row.channel_id, row.image_kind)] = {
+                        "result": row.result if isinstance(row.result, Mapping) else {},
+                        "feature_id": int(row.id),
+                    }
 
         eligible: list[DatasetSample] = []
         excluded: list[dict[str, object]] = []
@@ -741,6 +900,47 @@ class PatternDatasetBuilder:
                     features["warm_thumbnail"] = (
                         float(mean_rgb[0]) - float(mean_rgb[2]) >= 20.0
                     )
+                focus = result.get("composition_focus")
+                hue_family = result.get("dominant_hue_family")
+                style_cluster = result.get("visual_style_cluster")
+                if isinstance(focus, str) and focus:
+                    features["thumbnail_centered_focus"] = focus == "center"
+                    features["thumbnail_rule_of_thirds_focus"] = focus == "rule_of_thirds"
+                    features["thumbnail_balanced_composition"] = focus == "balanced"
+                if isinstance(hue_family, str) and hue_family:
+                    features["dominant_hue_family"] = hue_family
+                    features["thumbnail_warm_palette"] = hue_family in {
+                        "red", "orange", "yellow_green", "magenta_pink"
+                    }
+                    features["thumbnail_cool_palette"] = hue_family in {
+                        "green", "cyan_blue", "blue_purple"
+                    }
+                if isinstance(style_cluster, str) and style_cluster:
+                    features["visual_style_cluster"] = style_cluster
+                for key in (
+                    "colorfulness",
+                    "edge_density",
+                    "center_salience",
+                    "skin_tone_share",
+                    "center_edge_density",
+                    "left_edge_density",
+                    "right_edge_density",
+                ):
+                    number = _numeric(result.get(key))
+                    if number is not None:
+                        features[key] = _round(number)
+                edge_value = _numeric(result.get("edge_density"))
+                if edge_value is not None:
+                    features["thumbnail_high_edge_density"] = edge_value >= 0.22
+                colorfulness_value = _numeric(result.get("colorfulness"))
+                if colorfulness_value is not None:
+                    features["thumbnail_high_colorfulness"] = colorfulness_value >= 40.0
+                skin_value = _numeric(result.get("skin_tone_share"))
+                if skin_value is not None:
+                    features["thumbnail_person_region"] = skin_value >= 0.05
+                    features["thumbnail_person_centered"] = (
+                        skin_value >= 0.05 and str(result.get("skin_zone") or "") == "center"
+                    )
             else:
                 quality_flags.append("missing_color_features")
 
@@ -818,10 +1018,53 @@ class PatternDatasetBuilder:
             if metadata.topic_categories is not None:
                 features["has_topic_categories"] = len(metadata.topic_categories) > 0
 
+            # Content signals derived from the same historical metadata snapshot.
+            content_signals = content_metadata_signals(
+                metadata.title, metadata.description, metadata.tags, metadata.category_id
+            )
+            for key, value in content_signals.items():
+                if isinstance(value, bool):
+                    features[key] = value
+            # Optional transcript artifact: only present when actually stored.
+            transcript_row = features_by_video.get(video_id, {}).get(
+                "transcript_narrative_signals"
+            )
+            if transcript_row is not None:
+                feature_record_ids["transcript_narrative_signals"] = int(transcript_row.id)
+                if isinstance(transcript_row.result, Mapping):
+                    for key, value in transcript_row.result.items():
+                        if str(key).startswith("transcript_") and isinstance(
+                            value, (bool, int, float)
+                        ):
+                            features[str(key)] = value
+
+            # Channel branding features (avatar/banner) from local visual extraction.
+            channel_feature_ids: dict[str, int] = {}
+            branding_results: dict[str, Mapping[str, object]] = {}
+            for kind in ("avatar", "banner"):
+                item = channel_branding.get((str(channel_id), kind))
+                if item is None:
+                    continue
+                channel_feature_ids[f"channel_{kind}_visual"] = int(item["feature_id"])
+                result_map = item["result"]
+                if isinstance(result_map, Mapping):
+                    branding_results[kind] = result_map
+                    features.update(derive_channel_features(result_map, kind))
+            if "avatar" in branding_results and "banner" in branding_results:
+                avatar_hue = branding_results["avatar"].get("dominant_hue_family")
+                banner_hue = branding_results["banner"].get("dominant_hue_family")
+                if isinstance(avatar_hue, str) and avatar_hue and avatar_hue != "neutral":
+                    features["channel_branding_hue_consistent"] = avatar_hue == banner_hue
+                else:
+                    features["channel_branding_hue_consistent"] = False
+            if channel_feature_ids:
+                feature_record_ids.update(channel_feature_ids)
+
             if metadata.topic_categories:
                 topic_bucket = sorted(str(item) for item in metadata.topic_categories)[0]
             else:
                 topic_bucket = str(metadata.category_id or "unknown")
+            language = str(metadata.default_language or "unknown").strip().lower() or "unknown"
             age_days = max(0.0, (as_of_utc - published_at).total_seconds() / 86400.0)
             period_bucket = published_at.strftime("%Y-%m")
             size_bucket = channel_size_bucket(subscriber_count)
@@ -857,6 +1100,7 @@ class PatternDatasetBuilder:
                 )
                 continue
             group = GROUP_FAST if views_per_day >= cfg.success_min_views_per_day else GROUP_CONTROL
+            history_bucket = observation_count_bucket(len(snapshot_rows))
             stratum_key = "|".join(
                 (
                     format_name,
@@ -864,6 +1108,8 @@ class PatternDatasetBuilder:
                     size_bucket,
                     topic_bucket,
                     period_bucket,
+                    language,
+                    history_bucket,
                 )
             )
             eligible.append(
@@ -879,6 +1125,7 @@ class PatternDatasetBuilder:
                     age_bucket=age_bucket(age_days),
                     format=format_name,
                     topic_bucket=topic_bucket,
+                    language=language,
                     channel_size_bucket=size_bucket,
                     period_bucket=period_bucket,
                     published_at=published_at,
@@ -960,6 +1207,7 @@ class PatternDatasetBuilder:
                     age_bucket=sample.age_bucket,
                     format=sample.format,
                     topic_bucket=sample.topic_bucket,
+                    language=sample.language,
                     channel_size_bucket=sample.channel_size_bucket,
                     period_bucket=sample.period_bucket,
                     published_at=sample.published_at,
@@ -1055,6 +1303,7 @@ class PatternDatasetBuilder:
 
 __all__ = [
     "BOOLEAN_FEATURES",
+    "CATEGORICAL_CANDIDATE_FEATURES",
     "COMPARABLE_FORMATS",
     "DatasetSample",
     "FEATURE_DEFINITIONS",

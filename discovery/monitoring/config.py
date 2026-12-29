@@ -130,6 +130,10 @@ class MonitoringSettings(BaseSettings):
     alert_viral_enabled: bool = True
     alert_viral_min_confidence: float = Field(default=0.60, ge=0.0, le=1.0)
     alert_viral_min_velocity_per_hour: float = Field(default=100.0, ge=0.0)
+    alert_viral_max_age_days: float = Field(default=14.0, gt=0.0, le=365.0)
+    alert_viral_small_channel_max_subscribers: int = Field(
+        default=50_000, ge=0
+    )
 
     alert_trend_enabled: bool = True
     alert_trend_statuses: tuple[str, ...] = ("emerging", "growing")
@@ -270,6 +274,10 @@ class MonitoringSettings(BaseSettings):
             "alert_viral_enabled": self.alert_viral_enabled,
             "alert_viral_min_confidence": self.alert_viral_min_confidence,
             "alert_viral_min_velocity_per_hour": self.alert_viral_min_velocity_per_hour,
+            "alert_viral_max_age_days": self.alert_viral_max_age_days,
+            "alert_viral_small_channel_max_subscribers": (
+                self.alert_viral_small_channel_max_subscribers
+            ),
             "alert_trend_enabled": self.alert_trend_enabled,
             "alert_trend_statuses": list(self.alert_trend_statuses),
             "alert_trend_min_score": self.alert_trend_min_score,

@@ -182,7 +182,10 @@ def test_get_channels_batches_by_50():
     assert len(results) == 101
     assert requests_seen == ["channels.list"] * 3
     assert [len(call["params"]["id"].split(",")) for call in session.calls] == [50, 50, 1]
-    assert all(call["params"]["part"] == "snippet,statistics" for call in session.calls)
+    assert all(
+        call["params"]["part"] == "snippet,statistics,brandingSettings"
+        for call in session.calls
+    )
 
 
 def test_empty_batches_make_no_requests():

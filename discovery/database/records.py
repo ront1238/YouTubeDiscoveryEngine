@@ -90,6 +90,8 @@ class ChannelData:
     published_at: datetime | None = None
     country: str | None = None
     stats: ChannelStats | None = None
+    thumbnail_urls: dict[str, dict[str, object]] | None = None
+    banner_url: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.channel_id, str) or not self.channel_id.strip():

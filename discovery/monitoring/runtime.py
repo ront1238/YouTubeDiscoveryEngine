@@ -324,6 +324,9 @@ class MonitorRuntime:
         if command == "/stats":
             self._reply(chat_id, self._stats_text())
             return
+        if command == "/patterns":
+            self._reply(chat_id, self._patterns_text())
+            return
         self._reply(chat_id, "Неизвестная команда.\n\n" + self._help_text())
 
     def _reply(self, chat_id: int, text: str) -> None:
@@ -354,6 +357,7 @@ class MonitorRuntime:
                 "/status — состояние системы и последнего цикла",
                 "/last — последние отправленные находки",
                 "/stats — накопленная статистика работы",
+                "/patterns — подтверждённые общие закономерности",
                 "/help — эта справка",
                 f"Интервал цикла: {self.monitoring.monitor_interval_minutes} мин.",
             ]
@@ -415,6 +419,28 @@ class MonitorRuntime:
         ]
         if stats.get("last_error"):
             lines.append(f"Последняя ошибка: {stats.get('last_error')}")
+        return "\n".join(lines)
+
+    def _patterns_text(self) -> str:
+        summary = self.store.get_common_denominator(limit=5)
+        if not summary or not summary.get("patterns"):
+            return (
+                "ПОДТВЕРЖДЁННЫЕ ЗАКОНОМЕРНОСТИ\n"
+                "Пока нет подтверждённых ассоциаций по нескольким видео и каналам."
+            )
+        from discovery.monitoring.alerts import _PATTERN_FEATURE_LABELS
+
+        lines = ["ПОДТВЕРЖДЁННЫЕ ЗАКОНОМЕРНОСТИ (ассоциации, не доказанная причина)"]
+        for index, item in enumerate(summary.get("patterns") or [], start=1):
+            feature = str(item.get("feature_name") or "")
+            label = _PATTERN_FEATURE_LABELS.get(feature, feature.replace("_", " "))
+            direction = str(item.get("direction") or "")
+            relation = "чаще/выше у быстрорастущих" if direction == "positive" else "реже/ниже у быстрорастущих"
+            lines.append(
+                f"{index}. {label}: {relation} "
+                f"(видео {item.get('supporting_videos')}, каналы {item.get('supporting_channels')}, "
+                f"ниши {item.get('niche_count')})"
+            )
         return "\n".join(lines)
 
     def _last_text(self, limit: int) -> str:
@@ -618,6 +644,7 @@ class MonitorRuntime:
         retry_event_keys = {str(item.get("event_key")) for item in due}
         remaining_slots = max(0, max_alerts - len(retry_event_keys))
         created = 0
+        common_denominator_digest: str | None = None
         if remaining_slots > 0:
             engine = AlertEngine(self.monitoring)
             for candidate in self._ordered_candidates(candidates):
@@ -645,6 +672,9 @@ class MonitorRuntime:
                     created += 1
                     remaining_slots -= 1
                     send_queue.extend(event["deliveries"])
+                    candidate_digest = candidate.metrics.get("common_denominator_digest")
+                    if candidate_digest:
+                        common_denominator_digest = str(candidate_digest)
 
         sent = 0
         failed = 0
@@ -670,7 +700,13 @@ class MonitorRuntime:
                 continue
             try:
                 result = self.telegram_client.send_message(  # type: ignore[attr-defined]
-                    chat_id, str(delivery["message_text"])
+                    chat_id,
+                    str(delivery["message_text"]),
+                    **(
+                        {"parse_mode": "HTML"}
+                        if str(delivery.get("alert_type") or "") == ALERT_VIRAL
+                        else {}
+                    ),
                 )
                 message_id = (
                     result.get("message_id") if isinstance(result, Mapping) else None
@@ -717,7 +753,13 @@ class MonitorRuntime:
                     f"Telegram alert send failed (delivery_id={delivery.get('id')}, "
                     f"attempt={attempts}): {error}"
                 )
-        return {"created": created, "sent": sent, "failed": failed, "errors": errors}
+        return {
+            "created": created,
+            "sent": sent,
+            "failed": failed,
+            "errors": errors,
+            "common_denominator_digest": common_denominator_digest,
+        }
 
     def _notify_quota(
         self,
@@ -974,6 +1016,17 @@ class MonitorRuntime:
             alerts_failed = 0
             if not stopped and as_of is not None:
                 try:
+                    common_denominator = self.store.get_common_denominator()
+                    if common_denominator is not None:
+                        state = self.store.get_state()
+                        if (
+                            common_denominator.get("digest")
+                            == state.get("last_common_denominator_digest")
+                        ):
+                            common_denominator = None
+                except Exception:
+                    common_denominator = None
+                try:
                     candidates = AlertEngine(self.monitoring).evaluate(
                         analytics_rows=(
                             analysis_result.rows if analysis_result is not None else []
@@ -992,6 +1045,8 @@ class MonitorRuntime:
                             )
                         ),
                         trend_detail_lookup=trend_engine.get_trend_detail,
+                        common_denominator=common_denominator,
+                        now=as_of,
                     )
                     dispatched = self._dispatch_alerts(
                         candidates, cycle_id=cycle_id, now=self._now()
@@ -1000,6 +1055,11 @@ class MonitorRuntime:
                     alerts_sent = int(dispatched["sent"])
                     alerts_failed = int(dispatched["failed"])
                     telegram_errors.extend(str(item) for item in dispatched["errors"])
+                    denominator_digest = dispatched.get("common_denominator_digest")
+                    if denominator_digest:
+                        self.store.update_state(
+                            last_common_denominator_digest=str(denominator_digest)
+                        )
                 except Exception as exc:
                     message = "alerts: " + self._safe_telegram_error(exc)
                     cycle_errors.append(message)

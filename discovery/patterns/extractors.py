@@ -34,7 +34,10 @@ from discovery.database.models import (
     Video,
     VideoMetadataSnapshot,
     VideoThumbnailObservation,
+    VideoTranscript,
 )
+from discovery.patterns.content import content_metadata_signals, transcript_signals
+from discovery.patterns.visual import analyze_image
 from discovery.patterns.adapters import (
     DisabledVisionAdapter,
     VisionAdapter,
@@ -54,6 +57,7 @@ from discovery.vision.thumbnails import (
 FEATURE_IMAGE_PERCEPTUAL_HASH = "image_perceptual_hash"
 FEATURE_IMAGE_COLOR_STATS = "image_color_stats"
 FEATURE_METADATA_TEXT_STATS = "metadata_text_stats"
+FEATURE_TRANSCRIPT_NARRATIVE_SIGNALS = "transcript_narrative_signals"
 
 CONTENT_OBSERVATION_STATUSES = (AVAILABLE, NOT_MODIFIED)
 _MAX_ASSET_READ_BYTES = 20 * 1024 * 1024
@@ -457,6 +461,7 @@ class FeatureExtractionService:
                 "method": "dhash-8x8-row-major",
             }
             color_result = compute_color_stats(image)
+            color_result.update(analyze_image(image))
         finally:
             image.close()
         observation_observed_at = to_utc(observation["observed_at"])
@@ -622,6 +627,14 @@ class FeatureExtractionService:
                 else len(snapshot.topic_categories)
             ),
         }
+        result.update(
+            content_metadata_signals(
+                snapshot.title,
+                snapshot.description,
+                snapshot.tags,
+                snapshot.category_id,
+            )
+        )
         captured_at = to_utc(snapshot.captured_at)
         saved = self.features.save_feature(
             video_id=video_id,
@@ -649,6 +662,52 @@ class FeatureExtractionService:
                 "fields_used": sorted(content.keys()),
             },
         )
+        saved_features = [saved]
+        with self.db.session() as session:
+            transcript = session.scalars(
+                select(VideoTranscript)
+                .where(
+                    VideoTranscript.video_id == video_id,
+                    VideoTranscript.captured_at <= timestamp,
+                )
+                .order_by(VideoTranscript.captured_at.desc(), VideoTranscript.id.desc())
+                .limit(1)
+            ).first()
+        if transcript is not None and transcript.text:
+            narrative = transcript_signals(transcript.text, transcript.segments)
+            if narrative:
+                transcript_captured = to_utc(transcript.captured_at)
+                transcript_hash = hashlib.sha256(
+                    transcript.text.encode("utf-8")
+                ).hexdigest()
+                transcript_feature = self.features.save_feature(
+                    video_id=video_id,
+                    feature_type=FEATURE_TRANSCRIPT_NARRATIVE_SIGNALS,
+                    feature_version="narrative-v1",
+                    algorithm_version="lexical-narrative-1.0",
+                    source_kind="content_artifact",
+                    source_hash=transcript_hash,
+                    source_ref=str(transcript.id),
+                    result=narrative,
+                    extracted_at=timestamp,
+                    input_as_of=transcript_captured,
+                    confidence=None,
+                    provenance={
+                        "feature_class": "factual",
+                        "interpretation": None,
+                        "analysis_method": "lexical_structural_heuristics",
+                        "limitations": [
+                            "no_semantic_model",
+                            "language_dependent_lexicons",
+                            "transcript_source_must_be_authorized",
+                        ],
+                        "transcript_id": int(transcript.id),
+                        "transcript_source": transcript.source,
+                        "transcript_language": transcript.language,
+                        "transcript_captured_at": transcript_captured.isoformat(),
+                    },
+                )
+                saved_features.append(transcript_feature)
         return ExtractionOutcome(
             video_id=video_id,
             status="extracted",
@@ -656,7 +715,7 @@ class FeatureExtractionService:
             source_hash=source_hash,
             source_ref=str(snapshot.id),
             snapshot_id=int(snapshot.id),
-            features=(saved,),
+            features=tuple(saved_features),
             vision_adapter_status="not_applicable",
         )
 
@@ -669,6 +728,7 @@ __all__ = [
     "FEATURE_IMAGE_COLOR_STATS",
     "FEATURE_IMAGE_PERCEPTUAL_HASH",
     "FEATURE_METADATA_TEXT_STATS",
+    "FEATURE_TRANSCRIPT_NARRATIVE_SIGNALS",
     "FeatureExtractionError",
     "FeatureExtractionService",
     "compute_color_stats",

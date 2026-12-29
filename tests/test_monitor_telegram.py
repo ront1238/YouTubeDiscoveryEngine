@@ -85,6 +85,23 @@ def test_telegram_client_uses_long_polling_and_official_methods():
     assert session.closed is False  # injected sessions remain caller-owned
 
 
+def test_telegram_client_sends_html_parse_mode_when_requested():
+    session = FakeSession(
+        [FakeResponse(200, {"ok": True, "result": {"message_id": 7}})]
+    )
+    client = TelegramBotClient(TOKEN, session=session)
+    try:
+        client.send_message(99, "<b>alert</b>", parse_mode="HTML")
+        assert session.calls[0]["json"] == {
+            "chat_id": 99,
+            "text": "<b>alert</b>",
+            "disable_web_page_preview": True,
+            "parse_mode": "HTML",
+        }
+    finally:
+        client.close()
+
+
 def test_telegram_client_classifies_errors_and_redacts_token():
     session = FakeSession(
         [

@@ -9,8 +9,11 @@ from discovery.database.models import (
     AnalyticsRun,
     Channel,
     ChannelBaseline,
+    ChannelFeatureRecord,
+    ChannelImageObservation,
     ChannelMetadataSnapshot,
     ChannelSnapshot,
+    ChannelVisualMetadata,
     CollectionRun,
     MonitorAlert,
     MonitorAlertState,
@@ -43,6 +46,7 @@ from discovery.database.models import (
     VideoSearchHit,
     VideoSnapshot,
     VideoThumbnailObservation,
+    VideoTranscript,
 )
 from discovery.database.records import (
     ApiUsage,
@@ -71,7 +75,10 @@ __all__ = [
     "Channel",
     "ChannelBaseline",
     "ChannelData",
+    "ChannelFeatureRecord",
+    "ChannelImageObservation",
     "ChannelMetadataSnapshot",
+    "ChannelVisualMetadata",
     "ChannelSnapshot",
     "ChannelStats",
     "CollectionRun",
@@ -113,6 +120,7 @@ __all__ = [
     "VideoSnapshot",
     "VideoStats",
     "VideoThumbnailObservation",
+    "VideoTranscript",
     "create_sqlite_engine",
     "normalize_search_query",
 ]

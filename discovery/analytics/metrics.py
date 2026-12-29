@@ -62,6 +62,7 @@ class VelocityResult:
     latest_interval_hours: float | None
     latest_interval_views_delta: int | None
     windows: dict[str, WindowVelocity]
+    latest_two_intervals_views_delta: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,6 +264,18 @@ def calculate_velocity(
         average_per_hour = views_delta / elapsed
         average_per_day = average_per_hour * 24.0
 
+    latest_two_intervals_views_delta: int | None = None
+    if len(view_points) >= 3 and latest_interval_delta is not None:
+        previous_earlier, previous_later = view_points[-3], view_points[-2]
+        previous_hours = _hours_between(
+            previous_earlier.captured_at, previous_later.captured_at
+        )
+        if previous_hours > 0 and int(previous_later.view_count) >= int(previous_earlier.view_count):  # type: ignore[arg-type]
+            previous_delta = int(previous_later.view_count) - int(previous_earlier.view_count)  # type: ignore[arg-type]
+            latest_two_intervals_views_delta = (
+                previous_delta + latest_interval_delta
+            )
+
     return VelocityResult(
         velocity_per_hour=velocity_per_hour,
         velocity_per_day=velocity_per_day,
@@ -273,6 +286,7 @@ def calculate_velocity(
         latest_interval_hours=latest_interval_hours,
         latest_interval_views_delta=latest_interval_delta,
         windows=window_results,
+        latest_two_intervals_views_delta=latest_two_intervals_views_delta,
     )
 
 

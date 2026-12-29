@@ -26,6 +26,13 @@ from discovery.patterns.budget import (
     RESOURCE_NAMES,
 )
 from discovery.patterns.config import Stage8Config, get_stage8_config
+from discovery.patterns.channel_visuals import (
+    ChannelImageFetcher,
+    ChannelImageStore,
+    ChannelVisualFeatureExtractor,
+    validate_channel_image_url,
+)
+from discovery.patterns.content import content_metadata_signals, transcript_signals
 from discovery.patterns.extractors import (
     AssetIntegrityError,
     ExtractionOutcome,
@@ -33,9 +40,12 @@ from discovery.patterns.extractors import (
     FEATURE_IMAGE_COLOR_STATS,
     FEATURE_IMAGE_PERCEPTUAL_HASH,
     FEATURE_METADATA_TEXT_STATS,
+    FEATURE_TRANSCRIPT_NARRATIVE_SIGNALS,
     FeatureExtractionError,
     FeatureExtractionService,
 )
+from discovery.patterns.transcripts import TranscriptStore
+from discovery.patterns.visual import analyze_image, derive_channel_features
 from discovery.patterns.features import (
     FEATURE_SOURCE_KINDS,
     FeatureConflictError,
@@ -44,6 +54,10 @@ from discovery.patterns.features import (
 )
 from discovery.patterns.handlers import (
     BUILTIN_JOB_TYPES,
+    ChannelImageFetchHandler,
+    ChannelVisualFeatureHandler,
+    JOB_CHANNEL_IMAGE_FETCH,
+    JOB_EXTRACT_CHANNEL_VISUAL_FEATURES,
     JOB_EXTRACT_METADATA_FEATURES,
     JOB_EXTRACT_THUMBNAIL_FEATURES,
     JOB_PATTERN_ANALYSIS,
@@ -82,12 +96,26 @@ __all__ = [
     "FEATURE_IMAGE_COLOR_STATS",
     "FEATURE_IMAGE_PERCEPTUAL_HASH",
     "FEATURE_METADATA_TEXT_STATS",
+    "FEATURE_TRANSCRIPT_NARRATIVE_SIGNALS",
     "FEATURE_SOURCE_KINDS",
+    "ChannelImageFetcher",
+    "ChannelImageStore",
+    "ChannelVisualFeatureExtractor",
+    "TranscriptStore",
+    "analyze_image",
+    "content_metadata_signals",
+    "derive_channel_features",
+    "transcript_signals",
+    "validate_channel_image_url",
+    "ChannelImageFetchHandler",
+    "ChannelVisualFeatureHandler",
     "FeatureConflictError",
     "FeatureExtractionError",
     "FeatureExtractionService",
     "FeatureStorageError",
     "FeatureStore",
+    "JOB_CHANNEL_IMAGE_FETCH",
+    "JOB_EXTRACT_CHANNEL_VISUAL_FEATURES",
     "JOB_EXTRACT_METADATA_FEATURES",
     "JOB_EXTRACT_THUMBNAIL_FEATURES",
     "JOB_PATTERN_ANALYSIS",

@@ -448,6 +448,34 @@ class Repository:
                 run_id=run_id,
                 captured_at=now,
             )
+            if channel.thumbnail_urls is not None or channel.banner_url is not None:
+                from discovery.database.models import ChannelVisualMetadata
+
+                latest_visual = session.scalars(
+                    select(ChannelVisualMetadata)
+                    .where(ChannelVisualMetadata.channel_id == entity.channel_id)
+                    .order_by(
+                        ChannelVisualMetadata.captured_at.desc(),
+                        ChannelVisualMetadata.id.desc(),
+                    )
+                    .limit(1)
+                ).first()
+                avatar_urls = dict(channel.thumbnail_urls) if channel.thumbnail_urls else None
+                if (
+                    latest_visual is None
+                    or latest_visual.avatar_urls != avatar_urls
+                    or latest_visual.banner_url != channel.banner_url
+                ):
+                    session.add(
+                        ChannelVisualMetadata(
+                            channel_id=entity.channel_id,
+                            run_id=run_id,
+                            captured_at=now,
+                            avatar_urls=avatar_urls,
+                            banner_url=channel.banner_url,
+                        )
+                    )
+                    session.flush()
 
             if channel.stats is None or not channel.stats.has_measurements:
                 return False

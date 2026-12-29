@@ -412,6 +412,12 @@ def _add_stage8_arguments(sub) -> None:
     )
     report.add_argument("--json", action="store_true", dest="as_json")
 
+    summary = stage8_sub.add_parser(
+        "summary",
+        help="Show a cross-video summary of confirmed patterns, observed patterns and hypotheses",
+    )
+    summary.add_argument("--json", action="store_true", dest="as_json")
+
     worker = stage8_sub.add_parser(
         "worker",
         help="Run the durable Stage 8 analysis worker (requires S8_WORKER_ENABLED=true)",
@@ -2312,6 +2318,7 @@ def _handle_stage8(args: argparse.Namespace, repository: Repository | None) -> i
         print(f"  pattern_random_seed: {config.pattern_random_seed}")
         print(f"  pattern_min_group_videos: {config.pattern_min_group_videos}")
         print(f"  pattern_min_group_channels: {config.pattern_min_group_channels}")
+        print(f"  pattern_min_niche_count: {config.pattern_min_niche_count}")
         print(
             "  pattern_success_min_views_per_day: "
             f"{config.pattern_success_min_views_per_day}"
@@ -2411,6 +2418,105 @@ def _handle_stage8(args: argparse.Namespace, repository: Repository | None) -> i
             f"{'created' if result['created'] else 'already exists'} "
             f"status={job['status']} as_of={result['as_of']}"
         )
+        return 0
+    if action == "summary":
+        engine = PatternAnalysisEngine(db, config)
+        run = engine.get_latest_completed_run()
+        if run is None:
+            print(
+                "No completed pattern analysis found. "
+                "Run `python main.py stage8 analyze` and `python main.py stage8 worker`.",
+                file=sys.stderr,
+            )
+            return 1
+        run_id = int(run["id"])
+        hypotheses = engine.list_hypotheses(run_id=run_id)
+        groups: dict[str, list[dict[str, object]]] = {
+            "confirmed_associations": [],
+            "observed_patterns": [],
+            "preliminary_hypotheses": [],
+        }
+        for hypothesis in hypotheses:
+            status = str(hypothesis.get("status") or "")
+            if status == "supported":
+                bucket = "confirmed_associations"
+            elif status == "emerging":
+                bucket = "observed_patterns"
+            elif status == "preliminary":
+                bucket = "preliminary_hypotheses"
+            else:
+                continue
+            evidence = engine.list_evidence(hypothesis_id=int(hypothesis["id"]))
+            examples = [
+                {
+                    "video_id": item.get("video_id"),
+                    "channel_id": item.get("channel_id"),
+                    "has_feature": item.get("has_feature"),
+                }
+                for item in evidence
+                if item.get("role") == "supporting"
+                and item.get("group_name") == "fast_growing"
+            ][:3]
+            counterexamples = engine.list_counterexamples(
+                hypothesis_id=int(hypothesis["id"])
+            )
+            groups[bucket].append(
+                {
+                    "hypothesis": hypothesis,
+                    "examples": examples,
+                    "counterexamples": counterexamples[:3],
+                    "counterexamples_count": len(counterexamples),
+                }
+            )
+        if getattr(args, "as_json", False):
+            payload = {
+                "run": run,
+                "groups": groups,
+                "counts": {name: len(items) for name, items in groups.items()},
+                "interpretation": (
+                    "confirmed associations require holdout + channel independence; "
+                    "they are statistical associations, not causal success guarantees"
+                ),
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            return 0
+        print(f"PATTERN SUMMARY - run #{run_id} (as_of={_format_timestamp(run.get('as_of'))})")
+        print("  confirmed associations = supported; observed patterns = emerging; preliminary = unconfirmed")
+        for name, title in (
+            ("confirmed_associations", "CONFIRMED ASSOCIATIONS"),
+            ("observed_patterns", "OBSERVED PATTERNS"),
+            ("preliminary_hypotheses", "PRELIMINARY HYPOTHESES"),
+        ):
+            items = groups[name]
+            print(f"\n{title} ({len(items)})")
+            if not items:
+                print("  none")
+                continue
+            for index, entry in enumerate(items, start=1):
+                hypothesis = entry["hypothesis"]
+                observed = hypothesis.get("observed_facts") if isinstance(hypothesis.get("observed_facts"), dict) else {}
+                print(
+                    f"  {index}. {hypothesis.get('name')} "
+                    f"[{hypothesis.get('mechanic_type')}, tier={hypothesis.get('evidence_tier') or observed.get('evidence_tier') or 'n/a'}]"
+                )
+                print(
+                    f"     videos={hypothesis.get('supporting_videos')} "
+                    f"channels={hypothesis.get('supporting_channels')} "
+                    f"niches={hypothesis.get('niche_count')} "
+                    f"languages={hypothesis.get('language_count')} "
+                    f"cross_niche={bool(hypothesis.get('is_cross_niche'))}"
+                )
+                association = hypothesis.get("association") if isinstance(hypothesis.get("association"), dict) else {}
+                print(
+                    f"     direction={association.get('direction')} "
+                    f"p={association.get('p_value')} q={association.get('adjusted_p_value')} "
+                    f"holdout={association.get('holdout_confirmed')} "
+                    f"controls: videos={hypothesis.get('control_videos')} channels={hypothesis.get('control_channels')}"
+                )
+                examples = entry["examples"]
+                if examples:
+                    print("     examples: " + ", ".join(str(item.get("video_id")) for item in examples))
+                print(f"     counterexamples: {entry['counterexamples_count']}")
         return 0
     if action == "report":
         engine = PatternAnalysisEngine(db, config)

@@ -29,6 +29,11 @@ from discovery.monitoring.telegram import (
     redact_telegram_text,
     safe_telegram_error,
 )
+from discovery.monitoring.viral_rating import (
+    RatingFactor,
+    ViralRating,
+    rate_viral_video,
+)
 
 __all__ = [
     "ALERT_OPPORTUNITY",
@@ -43,13 +48,16 @@ __all__ = [
     "MonitorStore",
     "MonitoringConfigurationError",
     "MonitoringSettings",
+    "RatingFactor",
     "STARTUP_CHECK_VIDEO_ID",
     "TelegramAPIError",
     "TelegramBotClient",
     "TelegramError",
     "TelegramPoller",
     "TelegramTransportError",
+    "ViralRating",
     "get_monitoring_config",
+    "rate_viral_video",
     "monitor_lock_path_for_database",
     "normalize_telegram_proxy_url",
     "parse_command",

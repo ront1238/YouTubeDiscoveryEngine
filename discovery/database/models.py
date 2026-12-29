@@ -1488,6 +1488,9 @@ class MonitorState(Base):
         String(32), nullable=True
     )
     last_alert_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    last_common_denominator_digest: Mapped[str | None] = mapped_column(
+        String(64), nullable=True
+    )
     cycles_total: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
     )
@@ -2150,6 +2153,16 @@ class PatternHypothesis(Base):
     supporting_channels: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     control_videos: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     control_channels: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    niche_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    language_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    is_cross_niche: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    evidence_tier: Mapped[str | None] = mapped_column(String(24), nullable=True)
     early_signal: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("0")
     )
@@ -2413,3 +2426,166 @@ class PatternSnapshot(Base):
     evidence_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
     summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+class ChannelImageObservation(Base):
+    """Content-addressed observation of a channel avatar or banner image."""
+
+    __tablename__ = "channel_image_observations"
+    __table_args__ = (
+        Index(
+            "ix_channel_image_observations_channel_kind_observed",
+            "channel_id",
+            "image_kind",
+            "observed_at",
+        ),
+        CheckConstraint(
+            "image_kind IN ('avatar','banner')",
+            name="ck_channel_image_observations_kind",
+        ),
+        CheckConstraint(
+            "status IN ('available','not_modified','missing','blocked_url','too_large',"
+            "'unsupported_mime','invalid_image','network_error','http_error')",
+            name="ck_channel_image_observations_status",
+        ),
+        CheckConstraint(
+            "status IN ('available','not_modified') AND fetched_at IS NOT NULL "
+            "AND asset_sha256 IS NOT NULL OR "
+            "status NOT IN ('available','not_modified') AND fetched_at IS NOT NULL "
+            "AND asset_sha256 IS NULL",
+            name="ck_channel_image_observations_state",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("channels.channel_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    image_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_url: Mapped[str] = mapped_column(Text, nullable=False)
+    final_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    observed_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    fetched_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    asset_sha256: Mapped[str | None] = mapped_column(
+        String(64),
+        ForeignKey("thumbnail_assets.sha256", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    byte_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mime_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class ChannelFeatureRecord(Base):
+    """Versioned local visual feature record for a channel avatar/banner."""
+
+    __tablename__ = "channel_feature_records"
+    __table_args__ = (
+        UniqueConstraint(
+            "channel_id",
+            "image_kind",
+            "feature_type",
+            "feature_version",
+            "algorithm_version",
+            "source_hash",
+            name="uq_channel_feature_records_version_source",
+        ),
+        Index(
+            "ix_channel_feature_records_channel_kind_time",
+            "channel_id",
+            "image_kind",
+            "extracted_at",
+        ),
+        CheckConstraint(
+            "image_kind IN ('avatar','banner')",
+            name="ck_channel_feature_records_kind",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("channels.channel_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    image_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    feature_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    feature_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    algorithm_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_asset_sha256: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("thumbnail_assets.sha256", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    input_as_of: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    extracted_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    strict_as_of_eligible: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("0")
+    )
+    result: Mapped[object] = mapped_column(JSON, nullable=False)
+    result_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    provenance: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class VideoTranscript(Base):
+    """Optional transcript artifact for a video, when supplied by an authorized source."""
+
+    __tablename__ = "video_transcripts"
+    __table_args__ = (
+        Index("ix_video_transcripts_video_captured", "video_id", "captured_at"),
+        UniqueConstraint(
+            "video_id",
+            "language",
+            "source",
+            "captured_at",
+            name="uq_video_transcripts_source_version",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("videos.video_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    language: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    segments: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), nullable=False, default=utc_now
+    )
+
+class ChannelVisualMetadata(Base):
+    """Historical channel branding URLs (avatar variants and banner external URL)."""
+
+    __tablename__ = "channel_visual_metadata"
+    __table_args__ = (
+        Index(
+            "ix_channel_visual_metadata_channel_captured",
+            "channel_id",
+            "captured_at",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("channels.channel_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("collection_runs.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    captured_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    avatar_urls: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    banner_url: Mapped[str | None] = mapped_column(Text, nullable=True)

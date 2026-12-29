@@ -60,7 +60,7 @@ def test_stage8_worker_requires_explicit_enable_flag_and_does_not_touch_db(
     captured = capsys.readouterr()
     assert captured.out.strip() == "null"
     with Database(sqlite_url(tmp_path / "stage8_cli.db")) as db:
-        assert get_schema_version(db.engine) == get_head_revision() == "0014"
+        assert get_schema_version(db.engine) == get_head_revision() == "0015"
 
 
 def test_stage8_status_enqueue_budget_and_reconcile_cli(monkeypatch, tmp_path, capsys):

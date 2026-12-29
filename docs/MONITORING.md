@@ -122,6 +122,8 @@ Analytics, Trends, Opportunities и AI Provider. Прокси не записы�
 | `ALERT_VIRAL_ENABLED` | true | включить Viral Video Alert |
 | `ALERT_VIRAL_MIN_CONFIDENCE` | 0.60 | минимальная Stage 3 Data Confidence (0–1) |
 | `ALERT_VIRAL_MIN_VELOCITY_PER_HOUR` | 100 | минимальная velocity (просмотров/час) |
+| `ALERT_VIRAL_MAX_AGE_DAYS` | 14 | максимальный возраст видео для Viral Alert |
+| `ALERT_VIRAL_SMALL_CHANNEL_MAX_SUBSCRIBERS` | 50000 | порог «небольшого канала» для пояснения в алерте (не блокирует малые каналы) |
 | `ALERT_TREND_ENABLED` | true | включить Emerging Trend Alert |
 | `ALERT_TREND_STATUSES` | emerging,growing | статусы Stage 4, считающиеся новым/растущим трендом |
 | `ALERT_TREND_MIN_SCORE` | 55 | минимальный Trend Score (0–100) |
@@ -211,12 +213,9 @@ backoff; это не блокирует цикл мониторинга. Оши�
 
 ### A. Viral Video Alert
 
-Отправляется только при `rapid_growth=True` (Stage 3) и `insufficient_data=False`, при
-`data_confidence >= ALERT_VIRAL_MIN_CONFIDENCE` и
-`velocity_per_hour >= ALERT_VIRAL_MIN_VELOCITY_PER_HOUR`. Большое число просмотров само
-по себе **не** является основанием. В сообщении: название, ссылка, канал, просмотры,
-подписчики канала из последнего `channel_snapshot <= as_of` (или «н/д»), формат, дата
-публикации, Velocity, Acceleration, Outlier Score, Data Confidence и явные флаги.
+Отправляется только при `rapid_growth=True` (Stage 3), `insufficient_data=False`, наличии истории просмотров (не менее двух снапшотов при явных счётчиках), `data_confidence >= ALERT_VIRAL_MIN_CONFIDENCE`, `velocity_per_hour >= ALERT_VIRAL_MIN_VELOCITY_PER_HOUR`, возрасте видео не старше `ALERT_VIRAL_MAX_AGE_DAYS` и дополнительном подтверждении Stage 3: `accelerating=True` или `outlier=True`. Одного `rapid_growth` недостаточно; абсолютное число просмотров не является фильтром, поэтому небольшие каналы не отсекаются. Сообщение формируется как компактный HTML (`parse_mode=HTML`): название, канал, просмотры и прирост, скорость, возраст/формат, краткое объяснение причин и ссылка. Технические флаги и значения «н/д»/`unknown` не выводятся.
+
+Блок «Общий знаменатель» использует только уже сохранённые подтверждённые гипотезы Stage 8.3 (`status=supported`) из последнего завершённого pattern-run (не менее двух видео, двух независимых каналов и подтверждение на отложенной выборке). Если подтверждённых данных нет, блок в Telegram-алерте не показывается. Одинаковый набор результатов не повторяется в следующих алертах: digest последнего показанного блока хранится в `monitor_state`. Команда `/patterns` в Telegram и `python main.py stage8 summary` показывают сводку подтверждённых ассоциаций, наблюдаемых закономерностей и предварительных гипотез по группе видео. Новые признаки и сбор данных для этого блока синхронно внутри мониторинга не запускаются — используется только результат очереди Stage 8.
 
 ### B. Emerging Trend Alert
 

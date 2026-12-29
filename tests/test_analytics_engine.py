@@ -161,6 +161,8 @@ def test_engine_calculates_persists_and_keeps_raw_snapshots_separate(repository,
     assert target["latest_views"] == 800
     assert target["latest_snapshot_at"] == AS_OF
     assert target["views_delta"] == 700
+    assert target["latest_interval_views_delta"] == 600
+    assert target["latest_two_intervals_views_delta"] == 700
     assert target["elapsed_hours"] == pytest.approx(2.0)
     assert target["velocity_per_hour"] == pytest.approx(600.0)
     assert target["velocity_per_day"] == pytest.approx(14400.0)

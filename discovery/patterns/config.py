@@ -72,6 +72,7 @@ class Stage8Config(BaseSettings):
     pattern_random_seed: int = Field(default=42, ge=0, le=2_147_483_647)
     pattern_min_group_videos: int = Field(default=4, ge=1, le=5000)
     pattern_min_group_channels: int = Field(default=3, ge=1, le=5000)
+    pattern_min_niche_count: int = Field(default=2, ge=1, le=100)
     pattern_success_min_views_per_day: float = Field(default=1000.0, gt=0.0)
 
     @field_validator("thumbnail_storage_dir", mode="before")

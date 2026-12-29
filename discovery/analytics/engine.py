@@ -450,6 +450,9 @@ class AnalyticsEngine:
                 row = {
                     **meta,
                     **metric_values,
+                    "latest_two_intervals_views_delta": (
+                        velocity.latest_two_intervals_views_delta
+                    ),
                     "age_days": _round_or_none(age_days),
                 }
                 rows.append(row)

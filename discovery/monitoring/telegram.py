@@ -278,19 +278,20 @@ class TelegramBotClient:
         text: str,
         *,
         disable_web_page_preview: bool = True,
+        parse_mode: str | None = None,
     ) -> dict[str, object]:
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Telegram message text must not be empty")
         if len(text) > 4096:
             text = text[:4095] + "…"
-        result = self._request(
-            "sendMessage",
-            {
-                "chat_id": int(chat_id),
-                "text": text,
-                "disable_web_page_preview": bool(disable_web_page_preview),
-            },
-        )
+        payload: dict[str, object] = {
+            "chat_id": int(chat_id),
+            "text": text,
+            "disable_web_page_preview": bool(disable_web_page_preview),
+        }
+        if parse_mode is not None:
+            payload["parse_mode"] = str(parse_mode)
+        result = self._request("sendMessage", payload)
         if not isinstance(result, dict):
             raise TelegramAPIError("Telegram sendMessage returned an unexpected result")
         return result

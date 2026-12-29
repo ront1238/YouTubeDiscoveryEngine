@@ -33,11 +33,27 @@ def test_parse_channel_hidden_and_missing_statistics_are_none():
 
 
 def test_parse_channel_without_statistics_keeps_stats_none():
-    parsed = parse_channel({"id": "c1", "snippet": {"title": "Channel"}})
+    parsed = parse_channel(
+        {
+            "id": "c1",
+            "snippet": {
+                "title": "Channel",
+                "thumbnails": {
+                    "high": {"url": "https://yt3.googleusercontent.com/avatar=s800", "width": 800, "height": 800}
+                },
+            },
+            "brandingSettings": {
+                "image": {"bannerExternalUrl": "https://yt3.googleusercontent.com/banner=w2120-fcrop"}
+            },
+        }
+    )
     assert parsed is not None
     assert parsed.stats is None
     assert parsed.country is None
     assert parsed.published_at is None
+    assert parsed.thumbnail_urls is not None
+    assert parsed.thumbnail_urls["high"]["url"] == "https://yt3.googleusercontent.com/avatar=s800"
+    assert parsed.banner_url == "https://yt3.googleusercontent.com/banner=w2120-fcrop"
 
 
 def test_parse_video_missing_likes_and_comments_are_none_not_zero():

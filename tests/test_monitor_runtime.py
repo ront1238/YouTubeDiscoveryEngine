@@ -6,7 +6,7 @@ from datetime import timedelta
 
 from discovery.collector import SearchPage
 from discovery.collector.errors import QuotaExceededError, TransientAPIError
-from discovery.database import MonitorCycle
+from discovery.database import MonitorCycle, PatternHypothesis, PatternRun
 from discovery.monitoring import AlertEngine, MonitorRuntime, MonitorStore
 from tests.fakes import FakeClient
 from tests.monitor_helpers import (
@@ -99,6 +99,14 @@ def test_monitor_cycle_runs_existing_pipeline_sends_alerts_and_deduplicates(
                 "OPPORTUNITY ALERT",
             )
         )
+        viral_sent = [
+            item
+            for item in telegram.sent
+            if "VIRAL VIDEO ALERT" in str(item["text"])
+        ]
+        assert viral_sent
+        assert all(item["parse_mode"] == "HTML" for item in viral_sent)
+        assert all("<b>VIRAL VIDEO ALERT</b>" in str(item["text"]) for item in viral_sent)
         state = runtime.store.get_state()
         assert state["last_cycle_status"] == "completed"
         assert state["last_successful_collection_at"] is not None
@@ -502,6 +510,118 @@ def test_poller_survives_telegram_network_error_and_continues_long_polling(
     finally:
         stop_event.set()
         thread.join(timeout=5)
+
+
+def test_store_common_denominator_uses_only_sufficient_completed_patterns(
+    repository, clock
+):
+    clock.set(AS_OF)
+    store = MonitorStore(repository.db, clock=clock)
+    assert store.get_common_denominator() is None
+
+    with repository.db.session() as session:
+        run = PatternRun(
+            run_key="run-1",
+            calculated_at=AS_OF,
+            as_of=AS_OF,
+            algorithm_version="stage83-pattern-v1",
+            input_fingerprint="f" * 64,
+            parameters={},
+            status="completed",
+            dataset_summary={},
+            limitations=[],
+            created_at=AS_OF,
+        )
+        session.add(run)
+        session.flush()
+
+        def add_hypothesis(
+            key: str,
+            *,
+            status: str,
+            feature: str,
+            direction: str = "positive",
+            videos: int = 10,
+            channels: int = 4,
+            evidence: float = 0.7,
+        ) -> None:
+            session.add(
+                PatternHypothesis(
+                    hypothesis_key=key,
+                    version=1,
+                    pattern_run_id=int(run.id),
+                    name=f"Pattern {key}",
+                    mechanic_type="thumbnail_visual",
+                    description="association",
+                    definition={"feature_name": feature, "direction": direction},
+                    observed_facts={"feature_name": feature},
+                    association={"direction": direction},
+                    status=status,
+                    validation_status="holdout_supported",
+                    data_confidence=0.8,
+                    evidence_confidence=evidence,
+                    association_strength=0.6,
+                    replication_confidence=0.7,
+                    sample_videos=videos,
+                    sample_channels=channels,
+                    supporting_videos=videos,
+                    supporting_channels=channels,
+                    control_videos=10,
+                    control_channels=4,
+                    early_signal=False,
+                    early_signal_reasons=[],
+                    limitations=[],
+                    created_at=AS_OF,
+                )
+            )
+
+        add_hypothesis(
+            "feature_association:bright_thumbnail",
+            status="supported",
+            feature="bright_thumbnail",
+            evidence=0.8,
+        )
+        add_hypothesis(
+            "feature_association:title_has_question",
+            status="supported",
+            feature="title_has_question",
+            direction="negative",
+            videos=5,
+            channels=3,
+            evidence=0.6,
+        )
+        add_hypothesis(
+            "feature_association:high_contrast_thumbnail",
+            status="emerging",
+            feature="high_contrast_thumbnail",
+            videos=5,
+            channels=3,
+            evidence=0.6,
+        )
+        add_hypothesis(
+            "feature_association:dark_thumbnail",
+            status="supported",
+            feature="dark_thumbnail",
+            videos=1,
+            channels=1,
+        )
+        add_hypothesis(
+            "feature_association:warm_thumbnail",
+            status="rejected",
+            feature="warm_thumbnail",
+        )
+        session.flush()
+
+    summary = store.get_common_denominator()
+    assert summary is not None
+    patterns = summary["patterns"]
+    assert [item["feature_name"] for item in patterns] == [
+        "bright_thumbnail",
+        "title_has_question",
+    ]
+    assert patterns[0]["supporting_videos"] == 10
+    assert patterns[0]["supporting_channels"] == 4
+    assert patterns[1]["direction"] == "negative"
 
 
 def test_overlapping_cycle_trigger_is_skipped(repository, clock):

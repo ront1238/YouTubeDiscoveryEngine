@@ -66,7 +66,7 @@ def test_migration_0011_creates_monitoring_tables_and_preserves_existing_data(tm
 
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == "0015"
         inspector = inspect(db.engine)
         tables = set(inspector.get_table_names())
         assert set(STAGE7_TABLES) <= tables
@@ -85,9 +85,9 @@ def test_migration_0011_creates_monitoring_tables_and_preserves_existing_data(tm
 
         backup_path = tmp_path / "monitor_stage6_backup.sqlite"
         backup = create_stage6_backup(db, backup_path, clock=clock)
-        assert backup["schema_version"] == "0013"
+        assert backup["schema_version"] == "0015"
         assert set(backup["table_counts"]) == set(STAGE6_TABLES)
-        assert verify_stage6_backup(backup_path)["schema_version"] == "0013"
+        assert verify_stage6_backup(backup_path)["schema_version"] == "0015"
 
     downgrade_database(url, "0010")
     with Database(url) as db:
@@ -101,7 +101,7 @@ def test_migration_0011_creates_monitoring_tables_and_preserves_existing_data(tm
 
     upgrade_database(url, "head")
     with Database(url) as db:
-        assert get_schema_version(db.engine) == "0013"
+        assert get_schema_version(db.engine) == "0015"
         assert set(STAGE7_TABLES) <= set(inspect(db.engine).get_table_names())
 
 
@@ -112,7 +112,7 @@ def test_legacy_0010_backup_still_verified_but_0011_requires_monitor_tables(tmp_
 
     head_path = tmp_path / "head_0011.db"
     upgrade_database(sqlite_url(head_path), "head")
-    assert verify_stage6_backup(head_path)["schema_version"] == "0013"
+    assert verify_stage6_backup(head_path)["schema_version"] == "0015"
     # Removing a Stage 7 table breaks full-schema verification at 0011.
     import sqlite3
 

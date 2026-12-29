@@ -43,6 +43,7 @@ from discovery.database.models import (
 )
 from discovery.patterns.dataset import (
     BOOLEAN_FEATURES,
+    CATEGORICAL_CANDIDATE_FEATURES,
     FEATURE_DEFINITIONS,
     GROUP_CONTROL,
     GROUP_FAST,
@@ -104,6 +105,70 @@ _VISUAL_FEATURES = frozenset(
 _TOPIC_FEATURES = frozenset(
     {"has_topic_categories", "topic_categories_count", "tags_count"}
 )
+
+FEATURE_LABELS: dict[str, str] = {
+    "thumbnail_centered_focus": "центрированная композиция превью",
+    "thumbnail_rule_of_thirds_focus": "акцент в зоне третей превью",
+    "thumbnail_high_edge_density": "насыщенное деталями/контурами превью",
+    "thumbnail_high_colorfulness": "высокая цветность превью",
+    "thumbnail_person_region": "область, похожая на человека (skin-tone эвристика)",
+    "thumbnail_person_centered": "человеко-подобная область по центру (эвристика)",
+    "thumbnail_warm_palette": "тёплая палитра превью",
+    "thumbnail_cool_palette": "холодная палитра превью",
+    "thumbnail_balanced_composition": "сбалансированная композиция превью",
+    "colorfulness": "цветность превью",
+    "edge_density": "плотность контуров превью",
+    "center_salience": "визуальный акцент в центре превью",
+    "skin_tone_share": "доля участков, похожих на человека (эвристика)",
+    "center_edge_density": "детализация центра превью",
+    "left_edge_density": "детализация левой части превью",
+    "right_edge_density": "детализация правой части превью",
+    "visual_style_cluster": "визуальный стиль превью",
+    "dominant_hue_family": "основная цветовая семья превью",
+    "channel_avatar_style_cluster": "визуальный стиль аватарки канала",
+    "channel_banner_style_cluster": "визуальный стиль шапки канала",
+    "channel_avatar_bright": "светлая аватарка канала",
+    "channel_avatar_high_contrast": "контрастная аватарка канала",
+    "channel_avatar_high_saturation": "насыщенная аватарка канала",
+    "channel_avatar_centered_focus": "центрированная аватарка канала",
+    "channel_avatar_warm_palette": "тёплая аватарка канала",
+    "channel_avatar_colorful": "цветная аватарка канала",
+    "channel_avatar_person_region": "аватарка с человекоподобной областью (эвристика)",
+    "channel_banner_bright": "светлая шапка канала",
+    "channel_banner_high_contrast": "контрастная шапка канала",
+    "channel_banner_high_saturation": "насыщенная шапка канала",
+    "channel_banner_centered_focus": "центрированная шапка канала",
+    "channel_banner_warm_palette": "тёплая шапка канала",
+    "channel_banner_colorful": "цветная шапка канала",
+    "channel_banner_person_region": "шапка с человекоподобной областью (эвристика)",
+    "channel_branding_hue_consistent": "единая цветовая семья аватарки и шапки",
+    "title_question_hook": "вопросный заголовок",
+    "title_curiosity_gap": "интригующий заголовок",
+    "title_conflict": "конфликт/противопоставление в заголовке",
+    "title_emotional_trigger": "эмоциональный триггер в заголовке",
+    "title_how_to": "заголовок-инструкция how-to",
+    "title_list_format": "списочный формат заголовка",
+    "title_personal_address": "обращение к зрителю в заголовке",
+    "title_superlative": "превосходная степень/абсолют в заголовке",
+    "description_has_timestamps": "таймкоды глав в описании",
+    "description_has_links": "ссылки в описании",
+    "description_has_hashtags": "хэштеги в описании",
+    "description_has_cta": "призыв к действию в описании",
+    "description_curiosity_cues": "интрига в описании",
+    "transcript_opens_with_question": "транскрипт начинается с вопроса",
+    "transcript_hook_curiosity": "крючок-интрига в начале транскрипта",
+    "transcript_hook_direct_address": "обращение к зрителю в начале транскрипта",
+    "transcript_has_conflict_markers": "конфликт/противопоставление в транскрипте",
+    "transcript_has_emotional_markers": "эмоциональные маркеры в транскрипте",
+    "transcript_has_resolution_near_end": "развязка ближе к концу транскрипта",
+    "transcript_uses_first_person": "личное повествование в транскрипте",
+    "transcript_uses_direct_address": "обращение к зрителю в транскрипте",
+    "transcript_has_cta": "призыв к действию в транскрипте",
+    "transcript_question_density": "плотность вопросов в транскрипте",
+    "transcript_word_count": "объём транскрипта",
+    "transcript_hook_words": "слов в первые 30 секунд",
+    "transcript_hook_speech_rate_wpm": "темп речи в первые 30 секунд",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,14 +320,27 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def _mechanic_type(feature_name: str) -> str:
+    if feature_name.startswith("channel_"):
+        return "channel_branding"
+    if feature_name.startswith("transcript_"):
+        return "transcript_structure"
+    if feature_name.startswith("title_") or feature_name.startswith("description_"):
+        return "content_text"
     if feature_name == "thumbnail_phash":
         return "thumbnail_similarity"
-    if feature_name in _VISUAL_FEATURES:
+    if feature_name in _VISUAL_FEATURES or feature_name in {
+        "colorfulness", "edge_density", "center_salience", "skin_tone_share",
+        "center_edge_density", "left_edge_density", "right_edge_density",
+        "visual_style_cluster", "dominant_hue_family",
+        "thumbnail_centered_focus", "thumbnail_rule_of_thirds_focus",
+        "thumbnail_high_edge_density", "thumbnail_high_colorfulness",
+        "thumbnail_person_region", "thumbnail_person_centered",
+        "thumbnail_warm_palette", "thumbnail_cool_palette",
+        "thumbnail_balanced_composition",
+    }:
         return "thumbnail_visual"
-    if feature_name.startswith("title_"):
-        return "title_metadata"
-    if feature_name.startswith("description_"):
-        return "description_metadata"
+    if feature_name.startswith("title_") or feature_name.startswith("description_"):
+        return "content_text"
     if feature_name in _TOPIC_FEATURES:
         return "metadata_topic"
     return "metadata_feature"
@@ -285,21 +363,38 @@ def _make_spec(
     if "threshold" in meta:
         definition["threshold"] = meta["threshold"]
     if phash_value is not None:
-        definition["phash_value"] = phash_value
+        if feature_name == "thumbnail_phash":
+            definition["phash_value"] = phash_value
+        else:
+            definition["category_value"] = phash_value
     if key is None:
         if phash_value is not None:
             key = f"feature_association:{feature_name}:{phash_value}"
         else:
             key = f"feature_association:{feature_name}"
-    if phash_value is not None:
+    label = FEATURE_LABELS.get(feature_name)
+    if phash_value is not None and feature_name == "thumbnail_phash":
         name = f"Совпадение perceptual hash {phash_value[:12]} у быстрорастущих видео"
         description = (
             "Наблюдаемая связь точного 64-битного dHash миниатюры с быстрым ростом; "
             "это не оценка виральности и не причинно-следственный вывод."
         )
         mechanic = "thumbnail_similarity"
+    elif phash_value is not None:
+        label = label or feature_name.replace("_", " ")
+        name = f"{label}: вариант «{phash_value[:64]}» у быстрорастущих видео"
+        description = (
+            f"Сравнение распространённости варианта визуального/содержательного признака "
+            f"«{feature_name}» между быстрорастущими и контрольными видео; "
+            "наблюдаемая статистическая ассоциация, не причинно-следственный вывод."
+        )
+        mechanic = _mechanic_type(feature_name)
     elif feature_kind == "numeric":
-        name = f"Различие числового признака «{feature_name}» у быстрорастущих видео"
+        name = (
+            f"{label}: различие значения у быстрорастущих видео"
+            if label
+            else f"Различие числового признака «{feature_name}» у быстрорастущих видео"
+        )
         description = (
             f"Сравнение распределения признака {feature_name} "
             f"({meta.get('definition')}) между быстрыми и контрольными видео; "
@@ -307,7 +402,11 @@ def _make_spec(
         )
         mechanic = _mechanic_type(feature_name)
     else:
-        name = f"Признак «{feature_name}» чаще встречается у быстрорастущих видео"
+        name = (
+            f"{label}: связь с быстрым ростом"
+            if label
+            else f"Признак «{feature_name}» чаще встречается у быстрорастущих видео"
+        )
         description = (
             f"Сравнение доли видео с признаком {feature_name} "
             f"({meta.get('definition')}) между быстрыми и контрольными видео; "
@@ -337,6 +436,8 @@ def _spec_from_definition(key: str, definition: Mapping[str, object]) -> _Featur
             return None
         kind = str(meta.get("kind") or "boolean")
     phash_value = definition.get("phash_value")
+    if not isinstance(phash_value, str) or not phash_value:
+        phash_value = definition.get("category_value")
     if not isinstance(phash_value, str) or not phash_value:
         phash_value = None
     if kind not in {"boolean", "numeric", "categorical"}:
@@ -790,6 +891,10 @@ def _plan_hypothesis(
             "supporting_channels": 0,
             "control_videos": 0,
             "control_channels": 0,
+            "niche_count": 0,
+            "language_count": 0,
+            "is_cross_niche": False,
+            "evidence_tier": "insufficient_data",
             "early_signal": False,
             "early_signal_reasons": [],
             "limitations": limitations,
@@ -851,6 +956,24 @@ def _plan_hypothesis(
     control_support = int(discovery["control_support"])
     supporting_videos = len(supporting_records)
     supporting_channels = int(channel_info["supporting_channels"])
+    supporting_samples_for_scope = [
+        item["sample"] for item in supporting_records if isinstance(item.get("sample"), DatasetSample)
+    ]
+    niche_count = len(
+        {
+            sample.topic_bucket
+            for sample in supporting_samples_for_scope
+            if sample.topic_bucket and sample.topic_bucket != "unknown"
+        }
+    )
+    language_count = len(
+        {
+            sample.language
+            for sample in supporting_samples_for_scope
+            if sample.language and sample.language != "unknown"
+        }
+    )
+    is_cross_niche = bool(niche_count >= int(cfg.min_niche_count))
 
     # Holdout replication is evaluated only within the holdout split and
     # requires at least two videos per group (or a stricter configured group
@@ -970,6 +1093,15 @@ def _plan_hypothesis(
         else:
             status = "preliminary"
             validation_status = "not_validated"
+
+    if status == "supported":
+        evidence_tier = "confirmed_association"
+    elif status == "emerging":
+        evidence_tier = "observed_pattern"
+    elif status == "preliminary":
+        evidence_tier = "preliminary_hypothesis"
+    else:
+        evidence_tier = status
 
     # Early signal is explicitly a monitoring hint, never a success forecast.
     effect_norm = _clamp(
@@ -1648,6 +1780,12 @@ def _plan_hypothesis(
         limitations.append("missing_channel_metrics")
     if estimated_formats * 2 >= max(1, len(discovery_samples)):
         limitations.append("estimated_format")
+    if not is_cross_niche:
+        limitations.append("single_niche_only")
+    if language_count < 2:
+        limitations.append("single_language_only")
+    if supporting_videos <= 1:
+        limitations.append("single_supporting_video")
 
     observed_facts: dict[str, object] = {
         "dataset_as_of": _iso(dataset.as_of),
@@ -1668,6 +1806,10 @@ def _plan_hypothesis(
         "sample_channels": success_channels,
         "supporting_videos": supporting_videos,
         "supporting_channels": supporting_channels,
+        "niche_count": niche_count,
+        "language_count": language_count,
+        "is_cross_niche": is_cross_niche,
+        "evidence_tier": evidence_tier,
         "control_videos": control_n,
         "control_channels": control_channels,
         "holdout_available": holdout_available,
@@ -1697,6 +1839,10 @@ def _plan_hypothesis(
         "holdout_available": holdout_available,
         "holdout_confirmed": holdout_pass if holdout_available else None,
         "channel_independent": channel_independent,
+        "niche_count": niche_count,
+        "language_count": language_count,
+        "is_cross_niche": is_cross_niche,
+        "scope": "cross_niche" if is_cross_niche else "niche_specific",
     }
     snapshot_summary = {
         "feature_name": spec.feature_name,
@@ -1707,6 +1853,10 @@ def _plan_hypothesis(
         "direction": direction,
         "supporting_videos": supporting_videos,
         "supporting_channels": supporting_channels,
+        "niche_count": niche_count,
+        "language_count": language_count,
+        "is_cross_niche": is_cross_niche,
+        "evidence_tier": evidence_tier,
         "sample_videos": success_n,
         "control_videos": control_n,
         "adjusted_p_value": _round(q_value),
@@ -1718,6 +1868,7 @@ def _plan_hypothesis(
         "definition": definition,
         "status": status,
         "validation_status": validation_status,
+        "evidence_tier": evidence_tier,
         "data_confidence": _round(data_confidence),
         "evidence_confidence": _round(evidence_confidence),
         "association_strength": _round(association_strength),
@@ -1732,6 +1883,9 @@ def _plan_hypothesis(
         "supporting_channels": supporting_channels,
         "control_videos": control_n,
         "control_channels": control_channels,
+        "niche_count": niche_count,
+        "language_count": language_count,
+        "is_cross_niche": is_cross_niche,
         "early_signal": bool(early_signal),
         "early_signal_reasons": early_reasons,
         "limitations": limitations,
@@ -2071,28 +2225,30 @@ class PatternAnalysisEngine:
                 }
 
         # Candidate feature definitions: all standard factual features plus the
-        # most frequent (discovery-only) perceptual hashes.
+        # most frequent (discovery-only) categorical values for perceptual hash,
+        # visual style clusters, palette families and channel branding styles.
         specs: list[_FeatureSpec] = _standard_specs()
         known_spec_keys = {spec.key for spec in specs}
-        discovery_phash_counts: dict[str, int] = {}
-        for sample in discovery_samples:
-            value = sample.features.get("thumbnail_phash")
-            if isinstance(value, str) and value:
-                discovery_phash_counts[value] = (
-                    discovery_phash_counts.get(value, 0) + 1
+        for categorical_feature in CATEGORICAL_CANDIDATE_FEATURES:
+            discovery_counts: dict[str, int] = {}
+            for sample in discovery_samples:
+                value = sample.features.get(categorical_feature)
+                if isinstance(value, str) and value:
+                    discovery_counts[value] = discovery_counts.get(value, 0) + 1
+            ordered_values = sorted(
+                discovery_counts.items(),
+                key=lambda item: (-item[1], item[0]),
+            )[: cfg.max_phash_candidates]
+            for value, count in ordered_values:
+                if count < 2:
+                    continue
+                spec = _make_spec(
+                    categorical_feature, "categorical", phash_value=value
                 )
-        ordered_phashes = sorted(
-            discovery_phash_counts.items(),
-            key=lambda item: (-item[1], item[0]),
-        )[: cfg.max_phash_candidates]
-        for value, count in ordered_phashes:
-            if count < 2:
-                continue
-            spec = _make_spec(
-                "thumbnail_phash", "categorical", phash_value=value
-            )
-            specs.append(spec)
-            known_spec_keys.add(spec.key)
+                if spec.key in known_spec_keys:
+                    continue
+                specs.append(spec)
+                known_spec_keys.add(spec.key)
         # Recreate previously tracked definitions that are no longer in the
         # standard/candidate list, so their lineage can be updated.
         for key, prior in sorted(previous_latest.items()):
@@ -2531,6 +2687,10 @@ class PatternAnalysisEngine:
                     supporting_channels=int(plan["supporting_channels"]),
                     control_videos=int(plan["control_videos"]),
                     control_channels=int(plan["control_channels"]),
+                    niche_count=int(plan.get("niche_count") or 0),
+                    language_count=int(plan.get("language_count") or 0),
+                    is_cross_niche=bool(plan.get("is_cross_niche", False)),
+                    evidence_tier=plan.get("evidence_tier"),
                     early_signal=bool(plan["early_signal"]),
                     early_signal_reasons=list(plan["early_signal_reasons"] or []),
                     limitations=list(plan["limitations"] or []),

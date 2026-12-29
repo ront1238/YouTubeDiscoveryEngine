@@ -69,6 +69,7 @@ def test_velocity_multiple_snapshots_latest_average_and_six_hour_window():
 
     assert result.latest_interval_views_delta == 600
     assert result.latest_interval_hours == pytest.approx(3.0)
+    assert result.latest_two_intervals_views_delta == 900
     assert result.velocity_per_hour == pytest.approx(200.0)
     assert result.velocity_per_day == pytest.approx(4800.0)
     assert result.views_delta == 900

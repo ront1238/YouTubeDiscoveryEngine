@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 
 from sqlalchemy import func, select, update
@@ -15,6 +16,8 @@ from discovery.database import (
     MonitorAlertState,
     MonitorCycle,
     MonitorState,
+    PatternHypothesis,
+    PatternRun,
     TelegramProcessedUpdate,
 )
 from discovery.timeutils import to_utc, utc_now
@@ -550,6 +553,142 @@ class MonitorStore:
             }
         )
         return state_dict
+
+    # ------------------------------------------------------ common denominator
+
+    def get_common_denominator(self, *, limit: int = 2) -> dict[str, object] | None:
+        """Return confirmed cross-video pattern associations from Stage 8.3.
+
+        Only hypotheses from the latest completed pattern run with status
+        ``supported`` and at least two supporting videos/channels are shown.
+        """
+
+        safe_limit = max(1, min(5, int(limit)))
+        with self.db.session() as session:
+            run = session.scalars(
+                select(PatternRun)
+                .where(PatternRun.status == "completed")
+                .order_by(PatternRun.id.desc())
+                .limit(1)
+            ).first()
+            if run is None:
+                return None
+            rows = session.scalars(
+                select(PatternHypothesis)
+                .where(PatternHypothesis.pattern_run_id == int(run.id))
+                .order_by(
+                    PatternHypothesis.version.desc(),
+                    PatternHypothesis.id.desc(),
+                )
+            ).all()
+
+        seen: set[str] = set()
+        eligible: list[dict[str, object]] = []
+        for row in rows:
+            key = str(row.hypothesis_key or "")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if row.status != "supported":
+                continue
+            association = row.association if isinstance(row.association, Mapping) else {}
+            direction = str(association.get("direction") or "")
+            if direction not in {"positive", "negative"}:
+                continue
+            supporting_videos = int(row.supporting_videos or 0)
+            supporting_channels = int(row.supporting_channels or 0)
+            if supporting_videos < 2 or supporting_channels < 2:
+                continue
+            observed = row.observed_facts if isinstance(row.observed_facts, Mapping) else {}
+            definition = row.definition if isinstance(row.definition, Mapping) else {}
+            feature_name = observed.get("feature_name") or definition.get("feature_name")
+            category_value = (
+                definition.get("phash_value")
+                or definition.get("category_value")
+            )
+            if not isinstance(feature_name, str) or not feature_name:
+                continue
+            eligible.append(
+                {
+                    "feature_name": feature_name,
+                    "category_value": category_value,
+                    "direction": direction,
+                    "supporting_videos": supporting_videos,
+                    "supporting_channels": supporting_channels,
+                    "niche_count": int(getattr(row, "niche_count", 0) or 0),
+                    "language_count": int(getattr(row, "language_count", 0) or 0),
+                    "is_cross_niche": bool(getattr(row, "is_cross_niche", False)),
+                    "status": str(row.status),
+                    "evidence_tier": str(
+                        getattr(row, "evidence_tier", None) or "confirmed_association"
+                    ),
+                    "validation_status": str(row.validation_status or ""),
+                    "control_videos": int(row.control_videos or 0),
+                    "control_channels": int(row.control_channels or 0),
+                    "evidence_confidence": row.evidence_confidence,
+                    "association_strength": row.association_strength,
+                    "adjusted_p_value": association.get("adjusted_p_value"),
+                    "holdout_confirmed": association.get("holdout_confirmed"),
+                    "description": row.description,
+                    "hypothesis_key": key,
+                }
+            )
+
+        status_rank = {"supported": 0, "emerging": 1}
+        eligible.sort(
+            key=lambda item: (
+                0 if item.get("is_cross_niche") else 1,
+                status_rank.get(str(item.get("status")), 9),
+                -float(item.get("evidence_confidence") or 0.0),
+                -float(item.get("association_strength") or 0.0),
+                -int(item.get("supporting_channels") or 0),
+                str(item.get("hypothesis_key") or ""),
+            )
+        )
+        patterns = eligible[:safe_limit]
+        if not patterns:
+            return None
+        digest_payload = {
+            "run_id": int(run.id),
+            "patterns": [
+                (
+                    item["feature_name"],
+                    item["category_value"],
+                    item["direction"],
+                    item["supporting_videos"],
+                    item["supporting_channels"],
+                    item["niche_count"],
+                )
+                for item in patterns
+            ],
+        }
+        digest = hashlib.sha256(
+            repr(digest_payload).encode("utf-8")
+        ).hexdigest()
+        return {
+            "run_id": int(run.id),
+            "digest": digest,
+            "patterns": [
+                {
+                    "feature_name": item["feature_name"],
+                    "category_value": item["category_value"],
+                    "direction": item["direction"],
+                    "supporting_videos": item["supporting_videos"],
+                    "supporting_channels": item["supporting_channels"],
+                    "niche_count": item["niche_count"],
+                    "language_count": item["language_count"],
+                    "is_cross_niche": item["is_cross_niche"],
+                    "status": item["status"],
+                    "evidence_tier": item["evidence_tier"],
+                    "validation_status": item["validation_status"],
+                    "control_videos": item["control_videos"],
+                    "control_channels": item["control_channels"],
+                    "adjusted_p_value": item["adjusted_p_value"],
+                    "description": item["description"],
+                }
+                for item in patterns
+            ],
+        }
 
     # ----------------------------------------------------------- channel data
 

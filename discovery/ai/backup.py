@@ -52,10 +52,29 @@ STAGE83_TABLES: tuple[str, ...] = (
     "pattern_validations",
     "pattern_snapshots",
 )
-STAGE8_TABLES: tuple[str, ...] = STAGE81_TABLES + STAGE82_TABLES + STAGE83_TABLES
+STAGE815_TABLES: tuple[str, ...] = (
+    "channel_visual_metadata",
+    "channel_image_observations",
+    "channel_feature_records",
+    "video_transcripts",
+)
+STAGE8_TABLES: tuple[str, ...] = (
+    STAGE81_TABLES + STAGE82_TABLES + STAGE83_TABLES + STAGE815_TABLES
+)
 _STAGE8_METADATA_COLUMNS = ("description", "topic_categories")
-STAGE8_SCHEMA_VERSION = "0014"
-STAGE6_SCHEMA_VERSIONS = frozenset({"0009", "0010", "0011", "0012", "0013", "0014"})
+_STAGE815_COLUMNS: dict[str, tuple[str, ...]] = {
+    "monitor_state": ("last_common_denominator_digest",),
+    "pattern_hypotheses": (
+        "niche_count",
+        "language_count",
+        "is_cross_niche",
+        "evidence_tier",
+    ),
+}
+STAGE8_SCHEMA_VERSION = "0015"
+STAGE6_SCHEMA_VERSIONS = frozenset(
+    {"0009", "0010", "0011", "0012", "0013", "0014", "0015"}
+)
 
 _CHECK_NAME_RE = re.compile(
     r"CONSTRAINT\s+[\"`\[]?(?P<name>[A-Za-z0-9_]+)[\"`\]]?\s+CHECK\b",
@@ -138,6 +157,7 @@ def _expected_schema(
     include_stage8: bool = True,
     include_stage82: bool = True,
     include_stage83: bool = True,
+    include_stage815: bool = True,
 ) -> dict[str, dict[str, object]]:
     excluded = set()
     if not include_stage7:
@@ -149,6 +169,8 @@ def _expected_schema(
             excluded.update(STAGE82_TABLES)
         if not include_stage83:
             excluded.update(STAGE83_TABLES)
+        if not include_stage815:
+            excluded.update(STAGE815_TABLES)
     schema: dict[str, dict[str, object]] = {}
     for table in Base.metadata.sorted_tables:
         if table.name in excluded:
@@ -159,6 +181,12 @@ def _expected_schema(
             # columns; they must remain verifiable after upgrading the code.
             columns = dict(expected["columns"])  # type: ignore[arg-type]
             for column_name in _STAGE8_METADATA_COLUMNS:
+                columns.pop(column_name, None)
+            expected = dict(expected)
+            expected["columns"] = columns
+        if not include_stage815 and table.name in _STAGE815_COLUMNS:
+            columns = dict(expected["columns"])  # type: ignore[arg-type]
+            for column_name in _STAGE815_COLUMNS[table.name]:
                 columns.pop(column_name, None)
             expected = dict(expected)
             expected["columns"] = columns
@@ -359,11 +387,20 @@ def _validate_schema(
         "0012",
         "0013",
     }
+    include_stage815 = expected_schema_version not in {
+        "0009",
+        "0010",
+        "0011",
+        "0012",
+        "0013",
+        "0014",
+    }
     expected = _expected_schema(
         include_stage7=not legacy_schema,
         include_stage8=include_stage8,
         include_stage82=include_stage82,
         include_stage83=include_stage83,
+        include_stage815=include_stage815,
     )
     if stage6_only:
         required_stage6 = list(STAGE6_TABLES)

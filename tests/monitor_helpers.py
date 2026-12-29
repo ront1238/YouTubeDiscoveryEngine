@@ -101,6 +101,7 @@ class FakeTelegramClient:
             attempt = {
                 "chat_id": int(chat_id),
                 "text": str(text),
+                "parse_mode": kwargs.get("parse_mode"),
                 "at": time.monotonic(),
             }
             self.send_attempts.append(attempt)
@@ -111,6 +112,7 @@ class FakeTelegramClient:
             response = {
                 "chat_id": int(chat_id),
                 "text": str(text),
+                "parse_mode": kwargs.get("parse_mode"),
                 "message_id": message_id,
             }
             self.sent.append(response)

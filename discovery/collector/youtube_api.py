@@ -329,7 +329,7 @@ class YouTubeClient:
             payload = self._get(
                 "channels",
                 {
-                    "part": "snippet,statistics",
+                    "part": "snippet,statistics,brandingSettings",
                     "id": ",".join(batch),
                     "maxResults": len(batch),
                 },

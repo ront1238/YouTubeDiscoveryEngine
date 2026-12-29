@@ -118,6 +118,17 @@ def parse_channel(item: Mapping[str, Any] | None) -> ChannelData | None:
     country = _optional_text(snippet.get("country"))
     if country is not None:
         country = country.strip().upper() or None
+    branding = item.get("brandingSettings")
+    if not isinstance(branding, Mapping):
+        branding = {}
+    branding_image = branding.get("image")
+    if not isinstance(branding_image, Mapping):
+        branding_image = {}
+    banner_url = _optional_stripped_text(
+        branding_image.get("bannerExternalUrl")
+    ) or _optional_stripped_text(branding_image.get("bannerUrl"))
+    if banner_url is not None and len(banner_url) > 4096:
+        banner_url = None
 
     return ChannelData(
         channel_id=channel_id.strip(),
@@ -125,6 +136,8 @@ def parse_channel(item: Mapping[str, Any] | None) -> ChannelData | None:
         published_at=parse_utc(snippet.get("publishedAt")),
         country=country,
         stats=stats,
+        thumbnail_urls=_optional_thumbnails(snippet.get("thumbnails")),
+        banner_url=banner_url,
     )
 
 
